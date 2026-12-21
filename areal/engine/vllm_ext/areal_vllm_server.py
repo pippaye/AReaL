@@ -406,6 +406,66 @@ async def areal_abort_request(request_id: str, raw_request: Request):
     return JSONResponse({"status": "ok", "aborted": targets})
 
 
+def _collect_scheduler_load(llm) -> dict:
+    """Collect lightweight live output token counts and KV usage in the API server."""
+    running_output_tokens: dict[str, int] = {}
+    num_running = 0
+    num_waiting = 0
+    kv_cache_usage: float | None = None
+
+    output_processor = getattr(llm, "output_processor", None)
+    if output_processor is not None:
+        req_states = getattr(output_processor, "request_states", None)
+        if isinstance(req_states, dict):
+            num_running = len(req_states)
+            for req_id, state in list(req_states.items()):
+                n_out = 0
+                detok = getattr(state, "detokenizer", None)
+                if detok is not None:
+                    token_ids = getattr(detok, "output_token_ids", None)
+                    if token_ids is not None:
+                        n_out = len(token_ids)
+                if n_out == 0:
+                    stats = getattr(state, "stats", None)
+                    n_out = int(getattr(stats, "num_generation_tokens", 0) or 0)
+                running_output_tokens[str(req_id)] = n_out
+
+    # Read latest KV cache usage from vLLM Prometheus gauges when available.
+    try:
+        from prometheus_client import REGISTRY
+
+        for metric in REGISTRY.collect():
+            if metric.name in (
+                "vllm:kv_cache_usage_perc",
+                "vllm:gpu_cache_usage_perc",
+            ):
+                vals = [float(s.value) for s in metric.samples if s.value is not None]
+                if vals:
+                    kv_cache_usage = max(0.0, min(1.0, sum(vals) / len(vals)))
+            elif metric.name == "vllm:num_requests_waiting":
+                vals = [float(s.value) for s in metric.samples if s.value is not None]
+                if vals:
+                    num_waiting = int(sum(vals))
+    except Exception:
+        pass
+
+    result: dict = {
+        "num_running": num_running,
+        "num_waiting": num_waiting,
+        "running_output_tokens": running_output_tokens,
+    }
+    if kv_cache_usage is not None:
+        result["kv_cache_usage"] = kv_cache_usage
+    return result
+
+
+@router.get("/areal_scheduler_load")
+async def areal_scheduler_load(raw_request: Request):
+    """Expose lightweight live scheduler load snapshot for SEER routing."""
+    llm = raw_request.app.state.engine_client
+    return JSONResponse(_collect_scheduler_load(llm))
+
+
 async def _wait_if_paused():
     """Wait if generation is paused."""
     if not _generation_run_event.is_set():

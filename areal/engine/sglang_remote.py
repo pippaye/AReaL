@@ -480,6 +480,15 @@ class RemoteSGLangEngine(InferenceEngine):
     def set_proxy_gateway_addr(self, addr: str) -> None:
         return self._engine.set_proxy_gateway_addr(addr)
 
+    def set_seer_router_addr(self, addr: str | None) -> None:
+        return self._engine.set_seer_router_addr(addr)
+
+    async def arelease_session(self, session_id: str) -> None:
+        return await self._engine.arelease_session(session_id)
+
+    def release_session_sync(self, session_id: str) -> None:
+        return self._engine.release_session_sync(session_id)
+
     async def agenerate(self, req: ModelRequest) -> ModelResponse:
         """Asynchronously generate a response for the given request."""
         return await self._engine.agenerate(req)

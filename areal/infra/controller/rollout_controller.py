@@ -132,6 +132,10 @@ class RolloutController:
         self._proxy_gateway_port: int | None = None
         self._proxy_gateway_host: str | None = None
 
+        # Optional SEER centralized control-plane router
+        self._seer_router_server = None
+        self._seer_router_addr: str | None = None
+
     @property
     def _proxy_role(self) -> str:
         """Generate a unique proxy role name based on the worker role.
@@ -315,6 +319,40 @@ class RolloutController:
 
         logger.info("All engines are initialized...")
 
+        if self.config.seer_router.enable and self.server_infos:
+            from areal.infra.seer_router import (
+                SeerRouter,
+                SeerRouterServer,
+                derive_max_running_per_worker,
+            )
+
+            seer_cfg = self.config.seer_router
+            server_addrs = [
+                format_hostport(info.host, info.port) for info in self.server_infos
+            ]
+            max_running = derive_max_running_per_worker(
+                seer_cfg.max_running_per_worker, server_args
+            )
+            seer_router = SeerRouter(
+                server_addrs,
+                probe_k=seer_cfg.probe_k,
+                max_running_per_worker=max_running,
+                rebalance_min_token_diff=seer_cfg.rebalance_min_token_diff,
+            )
+            host = gethostip()
+            port = find_free_ports(1)[0]
+            self._seer_router_server = SeerRouterServer(seer_router, host, port)
+            self._seer_router_addr = self._seer_router_server.start()
+            await self._collective_rpc_async(
+                "set_seer_router_addr", addr=self._seer_router_addr
+            )
+            logger.info(
+                "SEER router started on %s (workers=%d, max_running_per_worker=%d)",
+                self._seer_router_addr,
+                len(server_addrs),
+                max_running,
+            )
+
     def destroy(self):
         # Stop background threads and shutdown the async task runner
         if self._dispatcher is not None:
@@ -343,6 +381,12 @@ class RolloutController:
                 logger.info("Proxy workers deleted")
             except Exception:
                 logger.error(f"Error deleting proxy workers: {traceback.format_exc()}")
+
+        # Shutdown SEER router if initialized
+        if self._seer_router_server is not None:
+            self._seer_router_server.stop()
+            self._seer_router_server = None
+            self._seer_router_addr = None
 
         # Shutdown proxy gateway if initialized
         self._stop_proxy_gateway()
@@ -419,6 +463,11 @@ class RolloutController:
                 f"http://{format_hostport(worker.ip, int(worker.worker_ports[0]))}"
             )
         await asyncio.gather(*init_tasks)
+
+        if self._seer_router_addr is not None:
+            await self._proxy_collective_rpc_async(
+                "set_seer_router_addr", addr=self._seer_router_addr
+            )
 
         logger.info(f"Proxy servers initialized. Addresses: {self.proxy_addrs}")
 
@@ -1136,6 +1185,8 @@ class RolloutController:
 
     def pause(self):
         self.dispatcher.pause()
+        if self._seer_router_server is not None:
+            self._seer_router_server.pause()
         # Proxy workers hold their own engines against the same inference
         # servers. Without pausing them too they keep issuing generation
         # requests during the weight-update window, while pause_generation is
@@ -1151,6 +1202,8 @@ class RolloutController:
         self._collective_rpc("resume", http_timeout=60.0)
         if self._proxy_started:
             self._proxy_collective_rpc("resume", http_timeout=60.0)
+        if self._seer_router_server is not None:
+            self._seer_router_server.resume()
         self.dispatcher.resume()
 
     def export_stats(self) -> dict[str, float]:

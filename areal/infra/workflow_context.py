@@ -35,6 +35,9 @@ class WorkflowContext:
 
     is_eval: bool = False
     task_id: int | None = None
+    prompt_id: str | None = None
+    session_id: str | None = None
+    sample_idx: int | None = None
 
 
 _current_context: ContextVar[WorkflowContext] = ContextVar(

@@ -66,8 +66,16 @@ class ExportTrajectoriesResponse(BaseModel):
 class SessionData:
     """Data associated with a single RL session."""
 
-    def __init__(self, session_id: str):
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        prompt_id: str | None = None,
+        sample_idx: int | None = None,
+    ):
         self.session_id = session_id
+        self.prompt_id = prompt_id
+        self.sample_idx = sample_idx
 
         self._completed = False
         self._completions = InteractionCache()

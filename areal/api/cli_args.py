@@ -2304,6 +2304,48 @@ class AgentConfig:
 
 
 @dataclass
+class SeerRouterConfig:
+    """Configuration for SEER online length-aware rollout routing."""
+
+    enable: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable SEER Probe-then-LPT and cross-DP load-aware routing."
+        },
+    )
+    probe_k: int = field(
+        default=2,
+        metadata={
+            "help": "Number of probe samples per prompt admitted with priority."
+        },
+    )
+    max_running_per_worker: int | None = field(
+        default=None,
+        metadata={
+            "help": "Soft per-worker concurrency cap. When None, derived from engine server args."
+        },
+    )
+    rebalance_min_token_diff: float = field(
+        default=2048.0,
+        metadata={
+            "help": "Minimum estimated remaining token gap between busiest and lightest DP before rebalancing."
+        },
+    )
+
+    def __post_init__(self):
+        if self.probe_k < 0:
+            raise ValueError(f"seer_router.probe_k must be >= 0, got {self.probe_k}")
+        if self.max_running_per_worker is not None and self.max_running_per_worker < 0:
+            raise ValueError(
+                f"seer_router.max_running_per_worker must be >= 0, got {self.max_running_per_worker}"
+            )
+        if self.rebalance_min_token_diff <= 0:
+            raise ValueError(
+                f"seer_router.rebalance_min_token_diff must be > 0, got {self.rebalance_min_token_diff}"
+            )
+
+
+@dataclass
 class InferenceEngineConfig:
     """Configuration for inference servers, including offpolicyness control."""
 
@@ -2449,6 +2491,10 @@ class InferenceEngineConfig:
     routing_strategy: str = field(
         default="round_robin",
         metadata={"help": "Routing strategy for the inference-service router."},
+    )
+    seer_router: SeerRouterConfig = field(
+        default_factory=SeerRouterConfig,
+        metadata={"help": "SEER online length-aware routing configuration."},
     )
     poll_interval: float = field(
         default=5.0,

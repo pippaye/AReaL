@@ -84,8 +84,35 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
     ) -> dict[str, Any] | None:
         from areal.experimental.openai import InteractionWithTokenLogpReward
 
+        base_ctx = workflow_context.get()
+        prompt_id = base_ctx.prompt_id or (
+            str(base_ctx.task_id) if base_ctx.task_id is not None else None
+        )
+
+        async def _run_sibling(idx: int):
+            sid = (
+                f"{base_ctx.task_id}:{idx}"
+                if base_ctx.task_id is not None
+                else f"grp-{id(data)}:{idx}"
+            )
+            workflow_context.set(
+                workflow_context.WorkflowContext(
+                    is_eval=base_ctx.is_eval,
+                    task_id=base_ctx.task_id,
+                    prompt_id=prompt_id,
+                    session_id=sid,
+                    sample_idx=idx,
+                )
+            )
+            try:
+                return await self.workflow.arun_episode(engine, data)
+            finally:
+                release_fn = getattr(engine, "arelease_session", None)
+                if callable(release_fn):
+                    await release_fn(sid)
+
         results = await asyncio.gather(
-            *[self.workflow.arun_episode(engine, data) for _ in range(self.group_size)]
+            *[_run_sibling(idx) for idx in range(self.group_size)]
         )
 
         valid_results = [r for r in results if r is not None]
@@ -391,6 +418,11 @@ class RemoteInfEngine(InferenceEngine):
         self._workflow_executor: WorkflowExecutor | None = None
         self._initialized = False
         self._proxy_gateway_addr: str | None = None
+        self._seer_router_addr: str | None = None
+        self._seer_router_client: Any = None
+        self._seer_local_router: Any = None
+        self._seer_active_sessions: set[str] = set()
+        self._seer_sessions_lock = Lock()
         self.local_server_processes: list[LocalInfServerInfo] = []
 
     def _wait_for_server(self, address: str, process: subprocess.Popen | None = None):
@@ -679,6 +711,76 @@ class RemoteInfEngine(InferenceEngine):
         # but for now it's a workaround for the next release.
         self._proxy_gateway_addr = addr
 
+    def set_seer_router_addr(self, addr: str | None) -> None:
+        """Set the centralized SEER control-plane router address."""
+        self._seer_router_addr = addr
+        if addr:
+            from areal.infra.seer_router import SeerRouterClient
+
+            self._seer_router_client = SeerRouterClient(addr)
+        else:
+            self._seer_router_client = None
+
+    def _get_seer_backend(self):
+        if not self.config.seer_router.enable:
+            return None
+        if self._seer_router_client is not None:
+            return self._seer_router_client
+        if self._seer_local_router is None and len(self.addresses) > 1:
+            from areal.infra.seer_router import SeerRouter, derive_max_running_per_worker
+
+            cfg = self.config.seer_router
+            self._seer_local_router = SeerRouter(
+                self.addresses,
+                probe_k=cfg.probe_k,
+                max_running_per_worker=derive_max_running_per_worker(
+                    cfg.max_running_per_worker
+                ),
+                rebalance_min_token_diff=cfg.rebalance_min_token_diff,
+            )
+            self._seer_local_router.start_monitor()
+        return self._seer_local_router
+
+    async def arelease_session(self, session_id: str) -> None:
+        """Release a completed multi-turn session in the SEER router if tracked."""
+        with self._seer_sessions_lock:
+            if session_id not in self._seer_active_sessions:
+                return
+            self._seer_active_sessions.discard(session_id)
+        seer = self._get_seer_backend()
+        if seer is None:
+            return
+        if self._seer_router_client is not None:
+            session = await workflow_context.get_aiohttp_session()
+            await self._seer_router_client.release_session(session_id, session=session)
+        elif self._seer_local_router is not None:
+            self._seer_local_router.release_session(session_id)
+
+    def release_session_sync(self, session_id: str) -> None:
+        """Best-effort synchronous release for stale session cleanup paths."""
+        with self._seer_sessions_lock:
+            if session_id not in self._seer_active_sessions:
+                return
+            self._seer_active_sessions.discard(session_id)
+        if self._seer_local_router is not None:
+            self._seer_local_router.release_session(session_id)
+        elif self._seer_router_addr:
+            import json
+            import urllib.request
+
+            body = json.dumps({"session_id": session_id}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://{self._seer_router_addr}/seer/release_session",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5.0):
+                    pass
+            except Exception:
+                pass
+
     def _wrap_openai_agent(self, agent: Any, proxy_addr: str) -> RolloutWorkflow:
         """Wrap an agent workflow in OpenAIProxyWorkflow (HTTP mode only).
 
@@ -951,20 +1053,26 @@ class RemoteInfEngine(InferenceEngine):
         accumulated_versions = []
         accumulated_routed_experts: list[np.ndarray] = []
 
-        # A single "rid" shares the same server to allow KV cache reuse
-        if req.rid in self.rid_to_address:
-            server_addr = self.rid_to_address[req.rid]
+        seer = self._get_seer_backend()
+        if seer is None:
+            # A single "rid" shares the same server to allow KV cache reuse
+            if req.rid in self.rid_to_address:
+                server_addr = self.rid_to_address[req.rid]
+            else:
+                server_addr = self.choose_server()
+                if len(self.rid_queue) >= RID_CACHE_SIZE:
+                    # Remove the oldest entry if cache is full
+                    oldest_rid = self.rid_queue.pop(0)
+                    self.rid_to_address.pop(oldest_rid, None)
+                self.rid_to_address[req.rid] = server_addr
+                self.rid_queue.append(req.rid)
         else:
-            server_addr = self.choose_server()
-            if len(self.rid_queue) >= RID_CACHE_SIZE:
-                # Remove the oldest entry if cache is full
-                oldest_rid = self.rid_queue.pop(0)
-                self.rid_to_address.pop(oldest_rid, None)
-            self.rid_to_address[req.rid] = server_addr
-            self.rid_queue.append(req.rid)
+            server_addr = self.addresses[0] if self.addresses else ""
 
         # Get the shared session from workflow context
         session = await workflow_context.get_aiohttp_session()
+        ctx = workflow_context.get() if seer is not None else None
+        logical_rid = req.rid
 
         # Deal with rollout interruption
         stop_reason = None
@@ -984,34 +1092,99 @@ class RemoteInfEngine(InferenceEngine):
             # version is current once the response arrives.
             request_version = self.get_version()
 
+            attempt_id: str | None = None
+            target_addr = server_addr
+            req_for_attempt = req
+            if seer is not None:
+                attempt_id = uuid.uuid4().hex
+                if ctx is not None and ctx.session_id is not None:
+                    with self._seer_sessions_lock:
+                        self._seer_active_sessions.add(ctx.session_id)
+                acquire_kwargs = dict(
+                    attempt_id=attempt_id,
+                    logical_rid=logical_rid,
+                    prompt_id=ctx.prompt_id if ctx is not None else None,
+                    session_id=ctx.session_id if ctx is not None else None,
+                    sample_idx=ctx.sample_idx if ctx is not None else None,
+                    preferred_rank=self._awex_engine_rank,
+                    rebalanceable=not bool(req.vision_msg_vllm),
+                )
+                if self._seer_router_client is not None:
+                    _, target_addr = await self._seer_router_client.acquire(
+                        **acquire_kwargs,
+                        session=session,
+                        timeout=self.config.request_timeout,
+                    )
+                else:
+                    _, target_addr = await seer.acquire(**acquire_kwargs)
+                req_for_attempt = req.copy()
+                req_for_attempt.rid = attempt_id
+
             # Build request using backend
             http_req = self.backend.build_generation_request(
-                req,
+                req_for_attempt,
                 with_lora=self.config.use_lora,
                 version=request_version,
             )
 
-            # Loop until the generation is complete
-            result = await arequest_with_retry(
-                session=session,
-                addr=server_addr,
-                endpoint=http_req.endpoint,
-                payload=http_req.payload,
-                method=http_req.method,
-                max_retries=self.config.request_retries,
-                timeout=self.config.request_timeout,
-                headers=http_req.headers,
-            )
-
-            # Assert response is JSON dict (not text/binary from error pages)
-            if not isinstance(result, dict):
-                raise ValueError(
-                    f"Expected JSON dict response, got {type(result).__name__}"
+            gen_tokens_this_attempt = 0
+            aborted_this_attempt = False
+            is_final_attempt = True
+            try:
+                # Loop until the generation is complete
+                result = await arequest_with_retry(
+                    session=session,
+                    addr=target_addr,
+                    endpoint=http_req.endpoint,
+                    payload=http_req.payload,
+                    method=http_req.method,
+                    max_retries=self.config.request_retries,
+                    timeout=self.config.request_timeout,
+                    headers=http_req.headers,
                 )
 
-            # Parse response using backend
-            gen_result = self.backend.parse_generation_response(result)
-            stop_reason = gen_result.stop_reason
+                # Assert response is JSON dict (not text/binary from error pages)
+                if not isinstance(result, dict):
+                    raise ValueError(
+                        f"Expected JSON dict response, got {type(result).__name__}"
+                    )
+
+                # Parse response using backend
+                gen_result = self.backend.parse_generation_response(result)
+                stop_reason = gen_result.stop_reason
+                gen_tokens_this_attempt = len(gen_result.output_tokens)
+                aborted_this_attempt = stop_reason == "abort"
+                is_final_attempt = (
+                    stop_reason in ["stop", "tool_calls", "length"]
+                    or (len(accumulated_output_tokens) + gen_tokens_this_attempt)
+                    >= ori_max_new_tokens
+                )
+            except BaseException:
+                aborted_this_attempt = True
+                is_final_attempt = True
+                raise
+            finally:
+                if seer is not None and attempt_id is not None:
+                    if self._seer_router_client is not None:
+                        try:
+                            await asyncio.shield(
+                                self._seer_router_client.complete(
+                                    attempt_id=attempt_id,
+                                    completion_tokens=gen_tokens_this_attempt,
+                                    aborted=aborted_this_attempt,
+                                    final=is_final_attempt,
+                                    session=session,
+                                )
+                            )
+                        except BaseException:
+                            pass
+                    else:
+                        seer.complete(
+                            attempt_id=attempt_id,
+                            completion_tokens=gen_tokens_this_attempt,
+                            aborted=aborted_this_attempt,
+                            final=is_final_attempt,
+                        )
 
             if (
                 req.metadata.get("return_routed_experts", False)

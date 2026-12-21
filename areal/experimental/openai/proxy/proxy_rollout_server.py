@@ -33,6 +33,7 @@ from areal.experimental.openai.chat_template_patches import (
     apply_keep_all_reasoning_patches,
 )
 from areal.experimental.openai.client import ArealOpenAI
+from areal.infra import workflow_context
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.infra.utils.http import validate_admin_api_key
 from areal.utils import name_resolve, names, seeding
@@ -422,6 +423,8 @@ def _cleanup_stale_sessions():
     if stale_sessions:
         for sid in stale_sessions:
             _remove_api_keys_for_session(sid)
+            if _engine is not None and hasattr(_engine, "release_session_sync"):
+                _engine.release_session_sync(sid)
         logger.info(f"Cleaned up {len(stale_sessions)} stale sessions")
 
     # Sweep orphaned API key mappings whose session_id is no longer in cache.
@@ -490,7 +493,11 @@ def start_session(request: StartSessionRequest) -> StartSessionResponse:
                 session_api_key = secrets.token_urlsafe(32)
 
         _capacity -= 1
-        _session_cache[session_id] = SessionData(session_id=session_id)
+        _session_cache[session_id] = SessionData(
+            session_id=session_id,
+            prompt_id=str(task_id),
+            sample_idx=idx,
+        )
         _api_key_to_session[session_api_key] = session_id
         _session_to_api_key[session_id] = session_api_key
 
@@ -498,7 +505,7 @@ def start_session(request: StartSessionRequest) -> StartSessionResponse:
 
 
 @app.post(f"/{RL_END_SESSION_PATHNAME}")
-def end_session(session_id: str = Depends(_require_session_key)):
+async def end_session(session_id: str = Depends(_require_session_key)):
     """End an RL session.
 
     Returns the number of recorded interactions so callers (e.g. the proxy
@@ -515,6 +522,8 @@ def end_session(session_id: str = Depends(_require_session_key)):
 
     # finish() outside lock to avoid holding lock during potential I/O
     session.finish()
+    if _engine is not None and hasattr(_engine, "arelease_session"):
+        await _engine.arelease_session(session_id)
     return {"message": "success", "interaction_count": interaction_count}
 
 
@@ -631,12 +640,24 @@ async def _call_client_create(
     if stream:
         kwargs["stream"] = True
 
+    prev_ctx = workflow_context.get()
+    workflow_context.set(
+        workflow_context.WorkflowContext(
+            is_eval=prev_ctx.is_eval,
+            task_id=prev_ctx.task_id,
+            prompt_id=session_data.prompt_id or prev_ctx.prompt_id,
+            session_id=session_id,
+            sample_idx=session_data.sample_idx,
+        )
+    )
     try:
         return await create_fn(areal_cache=session_data.completions, **kwargs)
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+    finally:
+        workflow_context.set(prev_ctx)
 
 
 @app.post(

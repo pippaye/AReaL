@@ -1129,8 +1129,15 @@ class WorkflowExecutor:
             perf_tracer.set_task_id(task_id)
 
             # Set workflow execution context
+            default_session_id = f"{task_id}:0"
             workflow_context.set(
-                WorkflowContext(is_eval=pending_task.is_eval, task_id=task_id)
+                WorkflowContext(
+                    is_eval=pending_task.is_eval,
+                    task_id=task_id,
+                    prompt_id=str(task_id),
+                    session_id=default_session_id,
+                    sample_idx=0,
+                )
             )
 
             manager = self.staleness_manager
@@ -1236,6 +1243,10 @@ class WorkflowExecutor:
                         "Workflow execution failed: %s", exc, exc_info=True
                     )
                 return None
+            finally:
+                release_fn = getattr(self.inference_engine, "arelease_session", None)
+                if callable(release_fn):
+                    await release_fn(default_session_id)
 
         return _execute_workflow
 
