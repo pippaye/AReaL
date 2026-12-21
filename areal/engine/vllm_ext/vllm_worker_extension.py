@@ -262,8 +262,18 @@ class VLLMWorkerExtension:
         reader: ColocateShmReader | None = None
         scratch_buf: torch.Tensor | None = None
         try:
-            group_rank = dist.get_rank(group)
-            group_world_size = dist.get_world_size(group)
+            # Custom weight-update groups created via init_custom_process_group
+            # are independent of each vLLM engine's local TP default_pg, so
+            # dist.get_rank(group) would map default_pg.rank() (0..tp-1) instead
+            # of the worker's actual rank (0..gen_world_size-1) in `group`.
+            group_rank = (
+                int(group.rank()) if hasattr(group, "rank") else dist.get_rank(group)
+            )
+            group_world_size = (
+                int(group.size())
+                if hasattr(group, "size")
+                else dist.get_world_size(group)
+            )
             device = self.model_runner.device
             if getattr(device, "type", "cpu") != "cpu":
                 current_platform.set_device(device)

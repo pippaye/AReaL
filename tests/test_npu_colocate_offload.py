@@ -447,12 +447,18 @@ def _colocate_broadcast_worker(
     expected_by_round: list[dict[str, torch.Tensor]],
     result_queue: mp.Queue,
 ):
-    """Subprocess worker exercising 2 consecutive colocate SHM + XCCL sync rounds."""
+    """Subprocess worker exercising 2 consecutive colocate SHM + XCCL sync rounds.
+
+    Each worker initializes an independent 1-rank default_pg (so
+    ``default_pg.rank() == 0`` on EVERY process, matching separate multi-engine
+    vLLM servers where each TP group has its own local WORLD rank 0..tp-1) and
+    joins a 2-rank custom weight-update group via ``rank_offset=rank``.
+    """
     try:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
         os.environ["MASTER_PORT"] = str(master_port_world)
-        os.environ["RANK"] = str(rank)
-        os.environ["WORLD_SIZE"] = str(world_size)
+        os.environ["RANK"] = "0"
+        os.environ["WORLD_SIZE"] = "1"
         os.environ["CUDA_VISIBLE_DEVICES"] = str(rank)
 
         # Stub minimal vllm modules so VLLMWorkerExtension imports cleanly offline
@@ -460,7 +466,8 @@ def _colocate_broadcast_worker(
         vllm_mod = types.ModuleType("vllm")
         vllm_dist = types.ModuleType("vllm.distributed")
         vllm_ps = types.ModuleType("vllm.distributed.parallel_state")
-        vllm_ps.get_world_group = lambda: SimpleNamespace(rank=rank)
+        # Each independent engine has local TP rank 0; rank_offset distinguishes engines!
+        vllm_ps.get_world_group = lambda: SimpleNamespace(rank=0)
         vllm_logger = types.ModuleType("vllm.logger")
         vllm_logger.init_logger = lambda name: MagicMock()
         vllm_lora = types.ModuleType("vllm.lora")
@@ -493,7 +500,7 @@ def _colocate_broadcast_worker(
         }.items():
             sys.modules[mod_name] = mod
 
-        dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+        dist.init_process_group(backend="gloo", rank=0, world_size=1)
 
         from areal.engine.vllm_ext.vllm_worker_extension import VLLMWorkerExtension
 
@@ -544,19 +551,20 @@ def _colocate_broadcast_worker(
                     if owners[idx] == rank:
                         writer.write(name, tensor)
                 writer.finalize()
-                dist.barrier()
 
                 # Stage 1: init temporary inference-only group, broadcast, verify, destroy
                 group_name = f"colocate_wu_round_{round_idx}"
                 ok, msg = ext.areal_init_update_weight_group(
                     master_address="127.0.0.1",
                     master_port=str(port),
-                    rank_offset=0,
+                    rank_offset=rank,
                     world_size=world_size,
                     backend="gloo",
                     group_name=group_name,
                 )
                 assert ok, msg
+                # Wait until both ranks have written SHM before broadcasting
+                dist.barrier(group=ext.weight_update_groups[group_name])
 
                 ok, msg = ext.areal_update_weights_colocate(
                     sync_dir=sync_dir,
@@ -574,7 +582,6 @@ def _colocate_broadcast_worker(
                     assert got_t.shape == exp_t.shape
                     assert torch.equal(got_t, exp_t)
 
-                dist.barrier()
                 assert not os.path.exists(os.path.join(sync_dir, f"dev_{rank}.bin"))
                 assert not os.path.exists(os.path.join(sync_dir, f"dev_{rank}.json"))
 
@@ -588,7 +595,7 @@ def _colocate_broadcast_worker(
 
 def test_colocate_shm_broadcast_two_ranks_two_rounds():
     """End-to-end 2-rank Gloo test for SHM export + coalesced broadcast + group destroy."""
-    ports = find_free_ports(3)
+    ports = find_free_ports(4)
     with tempfile.TemporaryDirectory() as tmp_dir:
         sync_dirs = [
             os.path.join(tmp_dir, "round_0"),
@@ -613,7 +620,7 @@ def test_colocate_shm_broadcast_two_ranks_two_rounds():
         procs = [
             ctx.Process(
                 target=_colocate_broadcast_worker,
-                args=(r, 2, ports[0], ports[1:], sync_dirs, expected_by_round, q),
+                args=(r, 2, ports[r], ports[2:], sync_dirs, expected_by_round, q),
             )
             for r in range(2)
         ]
