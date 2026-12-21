@@ -26,6 +26,7 @@ from areal.utils import logging
 logger = logging.getLogger("FLAPatchNPU")
 
 _NPU_GDN_CAUSAL_CONV1D = None
+_NPU_GDN_CAUSAL_CONV1D_WEIGHT_LAYOUT = "wd"
 
 
 def import_optional_module(module_name: str) -> Any | None:
@@ -284,6 +285,29 @@ def _as_gdn_triton_conv1d_weight(
     )
 
 
+def _as_gdn_dw_conv1d_weight(
+    weight: torch.Tensor, local_dim: int
+) -> torch.Tensor:
+    if weight.ndim == 3:
+        if weight.shape[0] == local_dim:
+            return weight.squeeze(1).contiguous()
+        if weight.shape[0] == 1:
+            weight = weight.expand(local_dim, *weight.shape[1:])
+            return weight.squeeze(1).contiguous()
+    if weight.ndim == 2:
+        if weight.shape[0] == local_dim:
+            return weight.contiguous()
+        if weight.shape[0] == 1:
+            return weight.expand(local_dim, weight.shape[1]).contiguous()
+        if weight.shape[-1] == local_dim:
+            return weight.transpose(-1, -2).contiguous()
+    raise ValueError(
+        "conv1d weight must be depthwise [D, 1, W]/[D, W], shared "
+        f"[1, 1, W]/[1, W], or kernel [W, D], got {tuple(weight.shape)} "
+        f"for local GDN dim {local_dim}."
+    )
+
+
 def _as_torch_conv1d_weight(weight: torch.Tensor) -> torch.Tensor:
     if weight.ndim == 3:
         return weight
@@ -419,9 +443,14 @@ def qwen3_5_gated_deltanet_forward(
         if causal_conv is not None:
             try:
                 local_conv_dim = local_key_dim * 2 + local_value_dim
-                triton_conv_weight = _as_gdn_triton_conv1d_weight(
-                    conv_weight, local_conv_dim
-                )
+                if _NPU_GDN_CAUSAL_CONV1D_WEIGHT_LAYOUT == "dw":
+                    triton_conv_weight = _as_gdn_dw_conv1d_weight(
+                        conv_weight, local_conv_dim
+                    )
+                else:
+                    triton_conv_weight = _as_gdn_triton_conv1d_weight(
+                        conv_weight, local_conv_dim
+                    )
                 triton_conv_bias = _expand_shared_gdn_conv1d_bias(
                     conv_bias, local_conv_dim
                 )
@@ -540,17 +569,37 @@ def qwen3_5_gated_deltanet_forward(
     return self.out_proj(core_attn_out)
 
 
-def patch_qwen3_5_chunk_gated_delta_rule_with_mindspeed() -> None:
-    global _NPU_GDN_CAUSAL_CONV1D
-    try:
-        # patch L2 norm before importing GDN
-        import areal.engine.megatron_utils.triton_l2norm_patch  # noqa: F401, I001
-        from mindspeed.core.ssm.chunk_gated_delta_rule import chunk_gated_delta_rule
-    except ImportError as exc:
-        logger.warning(
-            "Failed to import embedded MindSpeed chunk_gated_delta_rule: %s", exc
+def _load_custom_npu_gdn_backend(
+    spec: str,
+) -> tuple[Any, Any | None, str, str]:
+    module_name, sep, attr_name = spec.partition(":")
+    if not sep or not module_name or not attr_name:
+        raise ValueError(
+            f"Invalid AREAL_NPU_GDN_BACKEND={spec!r}; expected '<module>:<attr>'."
         )
-        raise
+    mod = importlib.import_module(module_name)
+    factory = getattr(mod, attr_name)
+    result = factory() if callable(factory) else factory
+    if not isinstance(result, tuple) or len(result) not in (2, 3):
+        raise ValueError(
+            f"AREAL_NPU_GDN_BACKEND={spec!r} must return "
+            "(chunk_gated_delta_rule, causal_conv1d[, weight_layout])."
+        )
+    chunk_fn = result[0]
+    conv_fn = result[1]
+    weight_layout = result[2] if len(result) == 3 else "dw"
+    if weight_layout not in ("wd", "dw"):
+        raise ValueError(
+            f"Unsupported causal_conv1d weight layout {weight_layout!r}; "
+            "expected 'wd' or 'dw'."
+        )
+    return chunk_fn, conv_fn, weight_layout, spec
+
+
+def _load_mindspeed_gdn_backend() -> tuple[Any, Any | None, str, str]:
+    # patch L2 norm before importing GDN
+    import areal.engine.megatron_utils.triton_l2norm_patch  # noqa: F401, I001
+    from mindspeed.core.ssm.chunk_gated_delta_rule import chunk_gated_delta_rule
 
     causal_conv1d = None
     if os.environ.get("AREAL_DISABLE_NPU_GDN_CAUSAL_CONV1D") != "1":
@@ -562,8 +611,83 @@ def patch_qwen3_5_chunk_gated_delta_rule_with_mindspeed() -> None:
                 "Falling back to torch conv1d.",
                 exc,
             )
-        else:
-            _NPU_GDN_CAUSAL_CONV1D = causal_conv1d
+    return chunk_gated_delta_rule, causal_conv1d, "wd", "mindspeed"
+
+
+def _load_fla_gdn_backend() -> tuple[Any, Any | None, str, str]:
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+    causal_conv1d = None
+    if os.environ.get("AREAL_DISABLE_NPU_GDN_CAUSAL_CONV1D") != "1":
+        try:
+            from fla.modules.convolution import causal_conv1d
+        except ImportError as exc:
+            logger.warning(
+                "Failed to import fla causal_conv1d: %s. Falling back to torch conv1d.",
+                exc,
+            )
+    return chunk_gated_delta_rule, causal_conv1d, "dw", "fla"
+
+
+def _resolve_npu_gdn_backend() -> tuple[Any, Any | None, str, str]:
+    spec = os.environ.get("AREAL_NPU_GDN_BACKEND", "").strip()
+    disable_conv = os.environ.get("AREAL_DISABLE_NPU_GDN_CAUSAL_CONV1D") == "1"
+
+    if ":" in spec:
+        try:
+            chunk_fn, conv_fn, layout, label = _load_custom_npu_gdn_backend(spec)
+            return chunk_fn, (None if disable_conv else conv_fn), layout, label
+        except Exception as exc:
+            logger.warning(
+                "Failed to load custom AREAL_NPU_GDN_BACKEND=%r: %s. "
+                "Falling back to built-in NPU GDN backends.",
+                spec,
+                exc,
+            )
+            spec = ""
+
+    if spec == "mindspeed":
+        return _load_mindspeed_gdn_backend()
+    if spec == "fla":
+        return _load_fla_gdn_backend()
+    if spec and spec != "auto":
+        raise ValueError(
+            f"Unsupported AREAL_NPU_GDN_BACKEND={spec!r}; "
+            "expected 'auto', 'mindspeed', 'fla', or '<module>:<attr>'."
+        )
+
+    errors: list[str] = []
+    for loader_name, loader in (
+        ("mindspeed", _load_mindspeed_gdn_backend),
+        ("fla", _load_fla_gdn_backend),
+    ):
+        try:
+            return loader()
+        except ImportError as exc:
+            logger.warning(
+                "Failed to import %s chunk_gated_delta_rule: %s",
+                loader_name,
+                exc,
+            )
+            errors.append(f"{loader_name}: {exc}")
+
+    raise ImportError(
+        "No NPU fused chunk_gated_delta_rule backend available ("
+        + "; ".join(errors)
+        + ")."
+    )
+
+
+def patch_qwen3_5_chunk_gated_delta_rule_with_mindspeed() -> None:
+    global _NPU_GDN_CAUSAL_CONV1D, _NPU_GDN_CAUSAL_CONV1D_WEIGHT_LAYOUT
+    (
+        chunk_gated_delta_rule,
+        causal_conv1d,
+        conv_weight_layout,
+        backend_label,
+    ) = _resolve_npu_gdn_backend()
+    _NPU_GDN_CAUSAL_CONV1D = causal_conv1d
+    _NPU_GDN_CAUSAL_CONV1D_WEIGHT_LAYOUT = conv_weight_layout
 
     patched_modules = []
     for module_name in (
@@ -590,11 +714,16 @@ def patch_qwen3_5_chunk_gated_delta_rule_with_mindspeed() -> None:
 
     if patched_modules:
         logger.info(
-            "Patched Qwen3.5 chunk_gated_delta_rule to embedded MindSpeed implementation: %s.",
+            "Patched Qwen3.5 chunk_gated_delta_rule using backend '%s': %s.",
+            backend_label,
             ", ".join(patched_modules),
         )
         if causal_conv1d is not None:
-            logger.info("Patched Qwen3.5 GatedDeltaNet to MindSpeed-MM causal_conv1d.")
+            logger.info(
+                "Patched Qwen3.5 GatedDeltaNet causal_conv1d (backend='%s', layout='%s').",
+                backend_label,
+                conv_weight_layout,
+            )
 
 
 QWEN3_5_PATCHES = {
