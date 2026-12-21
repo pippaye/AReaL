@@ -518,6 +518,26 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     return response
 
 
+def _attach_rollpacker_middleware(
+    app,
+    registry: ScopeCancellationRegistry,
+    request_ids: dict[str, set[str]],
+) -> None:
+    """Attach ScopeCancellationMiddleware whether or not Starlette built middleware_stack."""
+    if getattr(app, "middleware_stack", None) is not None:
+        app.middleware_stack = ScopeCancellationMiddleware(
+            app.middleware_stack,
+            registry=registry,
+            request_ids=request_ids,
+        )
+    else:
+        app.add_middleware(
+            ScopeCancellationMiddleware,
+            registry=registry,
+            request_ids=request_ids,
+        )
+
+
 if __name__ == "__main__":
     # NOTE(simon):
     # This section should be in sync with vllm/entrypoints/cli/main.py for CLI
@@ -542,8 +562,8 @@ if __name__ == "__main__":
         ]
         # Include AReaL's router with custom endpoints + overridden /v1/completions
         app.include_router(router)
-        app.add_middleware(
-            ScopeCancellationMiddleware,
+        _attach_rollpacker_middleware(
+            app,
             registry=_rollpacker_registry,
             request_ids=_rollpacker_request_ids,
         )

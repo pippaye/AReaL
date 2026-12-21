@@ -510,6 +510,61 @@ class TestRollPackerConfigDefaults(unittest.TestCase):
             self.assertIn("enable: bool = field(", src)
             self.assertIn("default=False", src)
 
+    def test_attach_rollpacker_middleware_handles_prebuilt_stack(self):
+        import ast
+
+        src = (ROOT / "areal/engine/vllm_ext/areal_vllm_server.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(src)
+        fn_node = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_attach_rollpacker_middleware"
+        )
+        ns = {
+            "ScopeCancellationMiddleware": ScopeCancellationMiddleware,
+            "ScopeCancellationRegistry": ScopeCancellationRegistry,
+        }
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<test>", "exec"), ns)
+        attach = ns["_attach_rollpacker_middleware"]
+
+        reg = ScopeCancellationRegistry()
+        req_ids: dict[str, set[str]] = {}
+
+        # Case 1: vLLM 0.20+ already built app.middleware_stack; add_middleware would raise.
+        class _StartedApp:
+            def __init__(self):
+                self.inner = object()
+                self.middleware_stack = self.inner
+
+            def add_middleware(self, *_args, **_kwargs):
+                raise RuntimeError(
+                    "Cannot add middleware after an application has started"
+                )
+
+        started_app = _StartedApp()
+        attach(started_app, reg, req_ids)
+        self.assertIsInstance(started_app.middleware_stack, ScopeCancellationMiddleware)
+        self.assertIs(started_app.middleware_stack.app, started_app.inner)
+
+        # Case 2: middleware_stack not built yet -> delegates to add_middleware.
+        class _FreshApp:
+            def __init__(self):
+                self.middleware_stack = None
+                self.added = []
+
+            def add_middleware(self, cls, **kwargs):
+                self.added.append((cls, kwargs))
+
+        fresh_app = _FreshApp()
+        attach(fresh_app, reg, req_ids)
+        self.assertEqual(len(fresh_app.added), 1)
+        self.assertIs(fresh_app.added[0][0], ScopeCancellationMiddleware)
+        self.assertIs(fresh_app.added[0][1]["registry"], reg)
+        self.assertIs(fresh_app.added[0][1]["request_ids"], req_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
