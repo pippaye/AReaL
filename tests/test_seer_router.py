@@ -257,6 +257,64 @@ class TestSeerRouter(unittest.IsolatedAsyncioTestCase):
         router.complete(attempt_id="a2_retry", completion_tokens=500)
         router.complete(attempt_id="a1", completion_tokens=500)
 
+    def test_build_seer_router_app_resolves_request_type_hints(self):
+        import sys
+        import types
+        from typing import get_type_hints
+
+        router = SeerRouter(["10.0.0.1:8000"])
+        registered = []
+
+        class _FakeRequest:
+            pass
+
+        class _FakeFastAPI:
+            def __init__(self, **_kwargs):
+                self.routes = registered
+
+            def get(self, path):
+                def _dec(fn):
+                    registered.append((path, fn))
+                    return fn
+
+                return _dec
+
+            def post(self, path):
+                def _dec(fn):
+                    registered.append((path, fn))
+                    return fn
+
+                return _dec
+
+        prev_fastapi = sys.modules.get("fastapi")
+        prev_mod_fastapi = seer.FastAPI
+        prev_mod_request = seer.Request
+        try:
+            if prev_mod_fastapi is None or prev_mod_request is None:
+                fake_mod = types.ModuleType("fastapi")
+                fake_mod.FastAPI = _FakeFastAPI
+                fake_mod.Request = _FakeRequest
+                sys.modules["fastapi"] = fake_mod
+            app = seer.build_seer_router_app(router)
+            self.assertIsNotNone(app)
+            if registered:
+                for _path, handler in registered:
+                    hints = get_type_hints(handler)
+                    if "request" in hints:
+                        self.assertIs(hints["request"], _FakeRequest)
+            else:
+                for route in getattr(app, "routes", ()):
+                    endpoint = getattr(route, "endpoint", None)
+                    if endpoint is not None:
+                        get_type_hints(endpoint)
+        finally:
+            seer.FastAPI = prev_mod_fastapi
+            seer.Request = prev_mod_request
+            if prev_fastapi is None:
+                sys.modules.pop("fastapi", None)
+            else:
+                sys.modules["fastapi"] = prev_fastapi
+
     def test_config_default_off_and_validation(self):
         try:
             from areal.api.cli_args import InferenceEngineConfig, SeerRouterConfig

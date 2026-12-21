@@ -14,8 +14,15 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+
+try:
+    from fastapi import FastAPI, Request
+except ImportError:  # pragma: no cover - optional for offline tests
+    FastAPI = None  # type: ignore[assignment]
+    Request = None  # type: ignore[assignment]
 
 from areal.utils import logging
 
@@ -700,9 +707,13 @@ class SeerRouter:
 
 def build_seer_router_app(router: SeerRouter):
     """Build a lightweight FastAPI control-plane app wrapping ``SeerRouter``."""
-    from contextlib import asynccontextmanager
+    global FastAPI, Request
+    if FastAPI is None or Request is None:
+        from fastapi import FastAPI as _FastAPI
+        from fastapi import Request as _Request
 
-    from fastapi import FastAPI, Request
+        FastAPI = _FastAPI
+        Request = _Request
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

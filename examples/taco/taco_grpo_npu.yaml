@@ -8,7 +8,7 @@ total_train_steps: 58
 tokenizer_path: ${actor.path}
 
 cluster:
-  n_nodes: 2
+  n_nodes: 4
   n_gpus_per_node: 16
   fileroot: /tmp/areal/experiments
   name_resolve:
@@ -19,7 +19,7 @@ scheduler:
   type: ray
 
 rollout:
-  backend: "vllm:d8p1t2"
+  backend: "vllm:d8p1t4"
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   max_concurrent_rollouts: 128
@@ -27,15 +27,36 @@ rollout:
   consumer_batch_size: ${train_dataset.batch_size}
   max_head_offpolicyness: 0
   enable_rollout_tracing: false
-  scheduling_spec: ${actor.scheduling_spec}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      mem: 64
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        VLLM_USE_V1: "1"
+        VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+        TASK_QUEUE_ENABLE: "1"
+        HCCL_EXEC_TIMEOUT: "14400"
+        HCCL_OP_EXPANSION_MODE: "HOST"
+        ACL_DEVICE_SYNC_TIMEOUT: "14400"
+        HCCL_EVENT_TIMEOUT: "14500"
+        HCCL_ASYNC_ERROR_HANDLING: "0"
+        ACL_STREAM_TIMEOUT: "14500000"
+        HCCL_CONNECT_TIMEOUT: "7200"
+        PYTORCH_NPU_ALLOC_CONF: "expandable_segments:False"
+        TORCH_COMPILE_DISABLE: "0"
+        VLLM_ASCEND_ENABLE_NZ: "0"
   fileroot: ${cluster.fileroot}
   tokenizer_path: ${tokenizer_path}
   dump_to_file: true
-  request_timeout: 3600.0
+  request_timeout: 7200.0
   agent:
     mode: inline
     export_style: individual
     turn_discount: 1.0
+    engine_max_tokens: 32768
+    session_timeout_seconds: 7200
     tool_call_parser: qwen3_coder
     reasoning_parser: qwen3
   seer_router:
@@ -46,14 +67,14 @@ rollout:
 gconfig:
   n_samples: 8
   min_new_tokens: 0
-  max_new_tokens: 8192
+  max_new_tokens: 32768
   max_tokens: 32768
   greedy: false
   temperature: 1.0
   top_p: 0.95
 
 actor:
-  backend: "fsdp:d4c4"
+  backend: "fsdp:d8c4"
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   path: Qwen/Qwen3.5-27B
@@ -85,10 +106,7 @@ actor:
   ppo_n_minibatches: 1
   recompute_logprob: true
   use_decoupled_loss: true
-  reward_norm:
-    mean_level: group
-    std_level: group
-    group_size: ${gconfig.n_samples}
+  reward_norm: null
   adv_norm:
     mean_level: batch
     std_level: batch
@@ -103,7 +121,7 @@ actor:
       env_vars:
         VLLM_USE_V1: "1"
         VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        TASK_QUEUE_ENABLE: "2"
+        TASK_QUEUE_ENABLE: "1"
         HCCL_EXEC_TIMEOUT: "14400"
         HCCL_OP_EXPANSION_MODE: "HOST"
         ACL_DEVICE_SYNC_TIMEOUT: "14400"
@@ -139,8 +157,24 @@ vllm:
   max_num_seqs: 32
   max_num_batched_tokens: 8192
   gpu_memory_utilization: 0.7
-  enforce_eager: true
+  enforce_eager: false
+  no_enable_prefix_caching: false
   gdn_prefill_backend: triton
+  compilation_config:
+    cudagraph_mode: FULL_DECODE_ONLY
+    cudagraph_capture_sizes:
+      - 1
+      - 2
+      - 4
+      - 8
+      - 16
+      - 24
+      - 32
+  additional_config:
+    ascend_scheduler_config:
+      enabled: false
+      enable_chunked_prefill: true
+    weight_nz_mode: 0
 
 train_dataset:
   batch_size: 128
