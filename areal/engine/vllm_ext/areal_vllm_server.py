@@ -120,6 +120,13 @@ class UpdateWeightsFromXcclRequest(OpenAIBaseModel):
     group_name: str
 
 
+class UpdateWeightsFromColocateRequest(OpenAIBaseModel):
+    sync_dir: str
+    group_name: str
+    bucket_bytes: int = 512 * 1024 * 1024
+    destroy_group: bool = True
+
+
 class UpdateWeightsFromXcclRequestLora(OpenAIBaseModel):
     names: list[str]
     dtypes: list[str]
@@ -257,6 +264,33 @@ async def areal_update_weight_xccl(raw_request: Request):
         ret_list = await llm.collective_rpc("areal_update_weight_xccl")
     finally:
         await llm.resume_generation()
+    return build_response(ret_list)
+
+
+@router.post("/areal_update_weights_colocate")
+async def areal_update_weight_colocate(
+    request: UpdateWeightsFromColocateRequest, raw_request: Request
+):
+    """Update weights from node-local SHM over an inference-only XCCL group.
+
+    Called while KV cache is still asleep (only ``tags=weights`` woken up), so
+    it intentionally avoids calling ``pause_generation`` or ``resume_generation``.
+    """
+    logger.info(
+        "API server starts areal_update_weight_colocate: sync_dir=%s group=%s",
+        request.sync_dir,
+        request.group_name,
+    )
+    llm = raw_request.app.state.engine_client
+    ret_list = await llm.collective_rpc(
+        "areal_update_weights_colocate",
+        args=(
+            request.sync_dir,
+            request.group_name,
+            request.bucket_bytes,
+            request.destroy_group,
+        ),
+    )
     return build_response(ret_list)
 
 

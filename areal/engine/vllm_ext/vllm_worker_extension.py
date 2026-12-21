@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
+import socket
+import time
 import traceback
 from contextlib import contextmanager
 
@@ -24,6 +27,12 @@ except ImportError:
 
 from areal.engine.core.distributed import init_custom_process_group
 from areal.infra.platforms import current_platform
+from areal.utils.colocate_shm import (
+    ColocateShmReader,
+    assign_local_shm_device_ids,
+    get_physical_device_id,
+    plan_packed_chunks,
+)
 from areal.utils.constants import DIST_GROUP_DEFAULT_TIMEOUT
 
 logger = init_logger("vllm_worker_extension")
@@ -229,6 +238,186 @@ class VLLMWorkerExtension:
             error_msg = f"Failed to update parameter! {e}."
             logger.error(error_msg)
             return False, error_msg
+
+    def areal_update_weights_colocate(
+        self,
+        sync_dir: str,
+        group_name: str,
+        bucket_bytes: int = 512 * 1024 * 1024,
+        destroy_group: bool = True,
+    ):
+        """Receive weights from node-local SHM and broadcast coalesced buckets.
+
+        Runs across an inference-only XCCL group (one rank per physical device)
+        while Actor weights are offloaded and KV cache is still asleep.
+        """
+        tik = time.perf_counter()
+        try:
+            group = self.weight_update_groups[group_name]
+        except KeyError:
+            error_msg = f"Weight update group named `{group_name}` not found"
+            logger.error(error_msg)
+            return False, error_msg
+
+        reader: ColocateShmReader | None = None
+        scratch_buf: torch.Tensor | None = None
+        try:
+            group_rank = dist.get_rank(group)
+            group_world_size = dist.get_world_size(group)
+            device = self.model_runner.device
+            local_device_idx = (
+                device.index if getattr(device, "index", None) is not None else 0
+            )
+            my_host = socket.gethostname()
+            my_phys_dev = get_physical_device_id(local_device_idx)
+
+            all_locations: list[tuple[str, str] | None] = [
+                None for _ in range(group_world_size)
+            ]
+            dist.all_gather_object(
+                all_locations, (my_host, my_phys_dev), group=group
+            )
+            resolved_locations = [
+                loc for loc in all_locations if loc is not None
+            ]
+            assigned_devs = assign_local_shm_device_ids(
+                sync_dir=sync_dir,
+                my_rank=group_rank,
+                my_host=my_host,
+                my_device_id=my_phys_dev,
+                all_rank_locations=resolved_locations,
+            )
+            reader = ColocateShmReader(sync_dir=sync_dir, device_ids=assigned_devs)
+
+            all_entries: list[list[dict] | None] = [
+                None for _ in range(group_world_size)
+            ]
+            dist.all_gather_object(all_entries, reader.entries, group=group)
+
+            undo_moe_postprocess_for_reload(self.model_runner.model)
+
+            per_rank_chunks = [
+                plan_packed_chunks(entries or [], bucket_bytes)
+                for entries in all_entries
+            ]
+            max_regular_bytes = max(
+                (
+                    chunk.nbytes
+                    for chunks in per_rank_chunks
+                    for chunk in chunks
+                    if 0 < chunk.nbytes <= bucket_bytes
+                ),
+                default=0,
+            )
+            if max_regular_bytes > 0:
+                scratch_buf = torch.empty(
+                    max_regular_bytes, dtype=torch.uint8, device=device
+                )
+
+            total_params = 0
+            total_chunks = 0
+            for src_rank, chunks in enumerate(per_rank_chunks):
+                for chunk in chunks:
+                    total_chunks += 1
+                    chunk_nbytes = chunk.nbytes
+                    if chunk_nbytes == 0:
+                        chunk_weights = [
+                            (
+                                entry["name"],
+                                torch.empty(
+                                    tuple(entry["shape"]),
+                                    dtype=getattr(torch, entry["dtype"]),
+                                    device=device,
+                                ),
+                            )
+                            for entry in chunk.entries
+                        ]
+                        with set_current_vllm_config(self.model_runner.vllm_config):
+                            self.model_runner.model.load_weights(weights=chunk_weights)
+                        total_params += len(chunk_weights)
+                        continue
+
+                    if scratch_buf is not None and chunk_nbytes <= scratch_buf.numel():
+                        buf = scratch_buf[:chunk_nbytes]
+                        oversized_buf = None
+                    else:
+                        oversized_buf = torch.empty(
+                            chunk_nbytes, dtype=torch.uint8, device=device
+                        )
+                        buf = oversized_buf
+
+                    if group_rank == src_rank:
+                        src_slice = reader.get_slice(
+                            chunk.file_idx, chunk.start_offset, chunk.end_offset
+                        )
+                        buf.copy_(src_slice, non_blocking=False)
+
+                    dist.broadcast(buf, src=src_rank, group=group, async_op=False)
+
+                    chunk_weights = []
+                    for entry in chunk.entries:
+                        t_dtype = getattr(torch, entry["dtype"])
+                        shape = tuple(entry["shape"])
+                        nbytes = int(entry["nbytes"])
+                        if nbytes == 0:
+                            tensor = torch.empty(shape, dtype=t_dtype, device=device)
+                        else:
+                            rel = int(entry["offset"]) - chunk.start_offset
+                            tensor = buf[rel : rel + nbytes].view(t_dtype).view(shape)
+                        chunk_weights.append((entry["name"], tensor))
+
+                    with set_current_vllm_config(self.model_runner.vllm_config):
+                        self.model_runner.model.load_weights(weights=chunk_weights)
+                    total_params += len(chunk_weights)
+                    del chunk_weights
+                    if oversized_buf is not None:
+                        del buf, oversized_buf
+
+            del scratch_buf
+            scratch_buf = None
+
+            if getattr(current_platform, "device_type", None) == "npu":
+                with set_current_vllm_config(self.model_runner.vllm_config):
+                    process_weights_after_loading(
+                        self.model_runner.model,
+                        self.model_runner.model_config,
+                        self.model_runner.device,
+                    )
+
+            current_platform.synchronize()
+            dist.barrier(group=group)
+            if group_rank == 0:
+                logger.info(
+                    "Colocated XCCL broadcast updated %d params in %d chunks in %.2fs",
+                    total_params,
+                    total_chunks,
+                    time.perf_counter() - tik,
+                )
+            return True, "Success"
+        except Exception as e:
+            error_msg = (
+                f"Failed to update weights in colocate mode: {e}\n"
+                f"{traceback.format_exc()}"
+            )
+            logger.error(error_msg)
+            return False, error_msg
+        finally:
+            if scratch_buf is not None:
+                del scratch_buf
+            if reader is not None:
+                reader.close(unlink=True)
+            if destroy_group and group_name in self.weight_update_groups:
+                pg = self.weight_update_groups.pop(group_name)
+                try:
+                    dist.destroy_process_group(pg)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to destroy temporary colocate group %s: %s",
+                        group_name,
+                        exc,
+                    )
+                gc.collect()
+                current_platform.clear_memory()
 
     def areal_update_weight_lora_xccl(self):
         # NOTE: This code relies on vLLM private APIs: _adapter_manager, _registered_adapters,

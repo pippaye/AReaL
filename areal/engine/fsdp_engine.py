@@ -8,6 +8,7 @@ import gc
 import math
 import os
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -112,6 +113,13 @@ from areal.utils import (
     perf_tracer,
     pkg_version,
     stats_tracker,
+)
+from areal.utils.colocate_shm import (
+    ColocateShmWriter,
+    align_offset,
+    cleanup_colocate_shm_dir,
+    get_physical_device_id,
+    plan_balanced_param_owners,
 )
 from areal.utils.constants import DIST_GROUP_DEFAULT_TIMEOUT
 from areal.utils.data import (
@@ -263,6 +271,11 @@ class FSDPEngine(TrainEngine):
 
         self.is_offload: bool = False
         self._offload_depth: int = 0
+        self._native_offloaded_parts: set[str] = set()
+        self._native_offload_weight_buffers: list[torch.Tensor | None] = []
+        self._native_offloaded_weight_indices: set[int] = set()
+        self._native_offload_optim_buffers: dict[tuple[int, Any], torch.Tensor] = {}
+        self._native_offloaded_optim_keys: set[tuple[int, Any]] = set()
         self._per_layer_optim_wrapper: PerLayerOptimWrapper | None = None
         self.enable_tree_training: bool = self.config.enable_tree_training
 
@@ -580,8 +593,15 @@ class FSDPEngine(TrainEngine):
         )
 
         if meta.type == "xccl" and not self.weight_update_group_initialized:
-            self._init_weight_update_from_distributed(meta)
-            self.weight_update_group_initialized = True
+            if meta.colocate_mode:
+                # Colocated XCCL uses a temporary inference-only communicator
+                # created and destroyed during stage 1 of each weight update so
+                # Actor and inference never share a physical device in one
+                # HCCL/NCCL group and no extra communicator HBM is retained.
+                self.weight_update_group_initialized = True
+            else:
+                self._init_weight_update_from_distributed(meta)
+                self.weight_update_group_initialized = True
 
         current_platform.synchronize()
         dist.barrier(group=self.cpu_group)
@@ -623,10 +643,15 @@ class FSDPEngine(TrainEngine):
     def update_weights(self, meta: WeightUpdateMeta):
         self._check_rollout_engine_connected()
         context = self._offload_aware_context()
-        if meta.colocate_mode and meta.colocate_stage == 1 and meta.type == "disk":
+        if meta.colocate_mode and meta.colocate_stage == 1 and meta.type in (
+            "disk",
+            "xccl",
+        ):
             context = nullcontext()
         with context:
-            if meta.type == "xccl":
+            if meta.type == "xccl" and meta.colocate_mode:
+                self._update_weights_from_distributed_colocate_stage(meta)
+            elif meta.type == "xccl":
                 assert self.weight_update_group_initialized
                 self._update_weights_from_distributed(meta)
             elif meta.type == "disk" and meta.colocate_mode:
@@ -915,11 +940,217 @@ class FSDPEngine(TrainEngine):
                 reduce_group=self.data_parallel_group,
             )
 
+    def _use_native_cpu_offload(self) -> bool:
+        """Return whether offload/onload should use native host CPU staging."""
+        return not is_tms_enabled() and current_platform.device_type == "npu"
+
+    @torch.no_grad()
+    def _native_offload_optimizer_to_cpu(self) -> None:
+        """Offload device-resident optimizer states into reusable CPU buffers."""
+        if (
+            self.optimizer is None
+            or not self.optimizer.state
+            or "optimizer" in self._native_offloaded_parts
+        ):
+            return
+
+        offloaded_keys: set[tuple[int, Any]] = set()
+        for param_group in self.optimizer.param_groups:
+            for param in param_group["params"]:
+                state = self.optimizer.state.get(param)
+                if not state:
+                    continue
+                param_id = id(param)
+                for key, value in state.items():
+                    if not isinstance(value, torch.Tensor):
+                        continue
+                    is_dt = isinstance(value, DTensor)
+                    local = value.to_local() if is_dt else value
+                    if local.device.type == "cpu":
+                        continue
+                    cache_key = (param_id, key)
+                    buf = self._native_offload_optim_buffers.get(cache_key)
+                    if (
+                        buf is None
+                        or buf.shape != local.shape
+                        or buf.dtype != local.dtype
+                    ):
+                        buf = torch.empty(local.shape, dtype=local.dtype, device="cpu")
+                        self._native_offload_optim_buffers[cache_key] = buf
+                    buf.copy_(local, non_blocking=False)
+                    state[key] = (
+                        DTensor(buf, value._spec, requires_grad=value.requires_grad)
+                        if is_dt
+                        else buf
+                    )
+                    offloaded_keys.add(cache_key)
+
+        self._native_offloaded_optim_keys = offloaded_keys
+        self._native_offloaded_parts.add("optimizer")
+
+    @torch.no_grad()
+    def _native_onload_optimizer_to_device(self) -> None:
+        """Restore previously offloaded optimizer states back to device."""
+        if (
+            self.optimizer is None
+            or not self.optimizer.state
+            or "optimizer" not in self._native_offloaded_parts
+        ):
+            return
+
+        offloaded_keys = self._native_offloaded_optim_keys
+        for param_group in self.optimizer.param_groups:
+            for param in param_group["params"]:
+                state = self.optimizer.state.get(param)
+                if not state:
+                    continue
+                param_id = id(param)
+                for key, value in state.items():
+                    if (param_id, key) not in offloaded_keys or not isinstance(
+                        value, torch.Tensor
+                    ):
+                        continue
+                    is_dt = isinstance(value, DTensor)
+                    local = value.to_local() if is_dt else value
+                    if local.device == self.device:
+                        continue
+                    dev_local = local.to(self.device, non_blocking=True)
+                    state[key] = (
+                        DTensor(
+                            dev_local,
+                            value._spec,
+                            requires_grad=value.requires_grad,
+                        )
+                        if is_dt
+                        else dev_local
+                    )
+
+        self._native_offloaded_optim_keys.clear()
+        self._native_offloaded_parts.discard("optimizer")
+
+    @torch.no_grad()
+    def _native_offload_weights_to_cpu(self) -> None:
+        """Offload FSDP2 sharded parameters/buffers via ``model._apply``."""
+        if self.model is None or "weights" in self._native_offloaded_parts:
+            return
+
+        for param in self.model.parameters():
+            if param.grad is not None:
+                param.grad = None
+
+        cursor = 0
+        offloaded_indices: set[int] = set()
+        buffers = self._native_offload_weight_buffers
+
+        def _offload_tensor(tensor: torch.Tensor) -> torch.Tensor:
+            nonlocal cursor
+            idx = cursor
+            cursor += 1
+            is_dt = isinstance(tensor, DTensor)
+            local = tensor.to_local() if is_dt else tensor
+            if local.device.type == "cpu":
+                return tensor
+            while len(buffers) <= idx:
+                buffers.append(None)
+            buf = buffers[idx]
+            if buf is None or buf.shape != local.shape or buf.dtype != local.dtype:
+                buf = torch.empty(local.shape, dtype=local.dtype, device="cpu")
+                buffers[idx] = buf
+            buf.copy_(local, non_blocking=False)
+            offloaded_indices.add(idx)
+            if is_dt:
+                return DTensor(buf, tensor._spec, requires_grad=tensor.requires_grad)
+            return buf
+
+        self.model._apply(_offload_tensor)
+        self._native_offloaded_weight_indices = offloaded_indices
+        self._native_offloaded_parts.add("weights")
+
+    @torch.no_grad()
+    def _native_onload_weights_to_device(self) -> None:
+        """Restore FSDP2 sharded parameters/buffers back to device via ``model._apply``."""
+        if self.model is None or "weights" not in self._native_offloaded_parts:
+            return
+
+        cursor = 0
+        offloaded_indices = self._native_offloaded_weight_indices
+        device = self.device
+
+        def _onload_tensor(tensor: torch.Tensor) -> torch.Tensor:
+            nonlocal cursor
+            idx = cursor
+            cursor += 1
+            if idx not in offloaded_indices:
+                return tensor
+            is_dt = isinstance(tensor, DTensor)
+            local = tensor.to_local() if is_dt else tensor
+            if local.device == device:
+                return tensor
+            dev_local = local.to(device, non_blocking=True)
+            if is_dt:
+                return DTensor(
+                    dev_local, tensor._spec, requires_grad=tensor.requires_grad
+                )
+            return dev_local
+
+        self.model._apply(_onload_tensor)
+        self._native_offloaded_weight_indices.clear()
+        self._native_offloaded_parts.discard("weights")
+
+    def _native_offload_parts(self, parts: set[str]) -> None:
+        """Offload a subset of ``{'optimizer', 'weights'}`` to host memory."""
+        to_offload = parts - self._native_offloaded_parts
+        if not to_offload:
+            return
+        tik = time.perf_counter()
+        if "optimizer" in to_offload:
+            self._native_offload_optimizer_to_cpu()
+        if "weights" in to_offload:
+            self._native_offload_weights_to_cpu()
+        gc.collect()
+        current_platform.clear_memory()
+        dist.barrier(group=self.cpu_group)
+        if self.rank == 0:
+            self.logger.info(
+                "Native CPU offload %s completed in %.2fs",
+                sorted(to_offload),
+                time.perf_counter() - tik,
+            )
+
+    def _native_onload_parts(self, parts: set[str]) -> None:
+        """Restore a subset of ``{'weights', 'optimizer'}`` back to device."""
+        to_onload = parts & self._native_offloaded_parts
+        if not to_onload:
+            return
+        tik = time.perf_counter()
+        if "weights" in to_onload:
+            self._native_onload_weights_to_device()
+        if "optimizer" in to_onload:
+            self._native_onload_optimizer_to_device()
+        current_platform.synchronize()
+        dist.barrier(group=self.cpu_group)
+        if self.rank == 0:
+            self.logger.info(
+                "Native CPU onload %s completed in %.2fs",
+                sorted(to_onload),
+                time.perf_counter() - tik,
+            )
+
     def offload(self) -> None:
-        """Offload model memory to CPU using torch_memory_saver.
+        """Offload model memory to CPU (TMS on CUDA, native CPU staging on NPU).
 
         Ref: https://github.com/THUDM/slime/blob/main/slime/backends/fsdp_utils/actor.py
         """
+        if self.is_offload:
+            return
+
+        if self._use_native_cpu_offload():
+            self.get_device_stats().log("before offload model")
+            self._native_offload_parts({"optimizer", "weights"})
+            self.get_device_stats().log("after offload model")
+            self.is_offload = True
+            return
+
         if not is_tms_enabled():
             raise RuntimeError(
                 "torch_memory_saver requires `enable_offload=True` in yaml config."
@@ -938,10 +1169,18 @@ class FSDPEngine(TrainEngine):
         self.is_offload = True
 
     def onload(self) -> None:
-        """Onload model memory from CPU back to GPU using torch_memory_saver.
+        """Onload model memory from CPU back to device.
 
         Ref: https://github.com/THUDM/slime/blob/main/slime/backends/fsdp_utils/actor.py
         """
+        if not self.is_offload:
+            return
+
+        if self._use_native_cpu_offload():
+            self._native_onload_parts({"weights", "optimizer"})
+            self.get_device_stats().log("after onload model")
+            self.is_offload = False
+            return
 
         torch_memory_saver.resume()
 
@@ -1691,6 +1930,120 @@ class FSDPEngine(TrainEngine):
 
         current_platform.synchronize()
         dist.barrier(group=self.cpu_group)
+
+    @trace_perf("fsdp_engine.update_weights_colocate", category="comm")
+    def _update_weights_from_distributed_colocate_stage(
+        self, meta: WeightUpdateMeta
+    ) -> None:
+        """Two-stage colocated XCCL weight sync via node-local shared memory.
+
+        Stage 0 (Actor awake): offload optimizer states first, all-gather FSDP
+        parameters, and have each Actor rank write a byte-balanced disjoint
+        subset of compute-dtype tensors into node-local ``/dev/shm``.
+        Stage 1 (Actor offloaded, rollout weights awake): Actor rank 0 creates a
+        temporary inference-only XCCL group across rollout workers so they map
+        local shared memory, broadcast coalesced buckets, load weights, unlink
+        SHM files, and destroy the temporary group before KV cache wakeup.
+        """
+        assert meta.path is not None, (
+            "Colocated XCCL weight update requires meta.path (SHM sync directory)."
+        )
+        sync_dir = meta.path
+
+        if meta.colocate_stage == 0:
+            tik = time.perf_counter()
+            if self._use_native_cpu_offload():
+                self._native_offload_parts({"optimizer"})
+            elif self.model is not None:
+                for param in self.model.parameters():
+                    if param.grad is not None:
+                        param.grad = None
+
+            if self.config.use_lora:
+                named_params = [
+                    (name, param)
+                    for name, param in self._get_model_name_parameters(meta)
+                    if param.requires_grad
+                ]
+            else:
+                named_params = list(self._get_model_name_parameters(meta))
+
+            compute_dtype = self._compute_dtype()
+            param_nbytes = [
+                param.numel()
+                * (
+                    compute_dtype.itemsize
+                    if param.is_floating_point()
+                    else param.element_size()
+                )
+                for _, param in named_params
+            ]
+            owners = plan_balanced_param_owners(param_nbytes, self.world_size)
+
+            owned_total_bytes = 0
+            for idx, owner in enumerate(owners):
+                if owner == self.rank:
+                    owned_total_bytes = align_offset(owned_total_bytes)
+                    owned_total_bytes += param_nbytes[idx]
+
+            local_dev = current_platform.current_device()
+            phys_dev = get_physical_device_id(local_dev)
+            writer = ColocateShmWriter(
+                sync_dir=sync_dir,
+                device_id=phys_dev,
+                total_bytes=owned_total_bytes,
+            )
+            try:
+                for idx, (name, param) in enumerate(named_params):
+                    tensor = self._get_full_tensor(param)
+                    if owners[idx] == self.rank:
+                        tensor = self._cast_to_compute_dtype(tensor)
+                        writer.write(name, tensor)
+                    del tensor
+                writer.finalize()
+            except Exception:
+                writer.abort()
+                raise
+
+            current_platform.synchronize()
+            dist.barrier(group=self.cpu_group)
+            if self.rank == 0:
+                self.logger.info(
+                    "Colocated XCCL stage 0 wrote %d params to SHM (%s) in %.2fs",
+                    len(named_params),
+                    sync_dir,
+                    time.perf_counter() - tik,
+                )
+            return
+
+        # Stage 1: Actor is offloaded; rank 0 orchestrates inference-only XCCL.
+        tik = time.perf_counter()
+        stage1_error: Exception | None = None
+        if dist.get_rank() == 0:
+            try:
+                stage_meta = copy.copy(meta)
+                stage_meta.nccl_master_address = gethostip()
+                stage_meta.nccl_master_port = find_free_ports(1)[0]
+                stage_meta.nccl_group_name = (
+                    f"colocate_wu_v{meta.version}_{uuid.uuid4().hex[:6]}"
+                )
+                self.rollout_engine.init_weights_update_group(stage_meta).result()
+                self.rollout_engine.update_weights_from_distributed(
+                    stage_meta, []
+                ).result()
+            except Exception as exc:  # noqa: BLE001
+                stage1_error = exc
+        dist.barrier(group=self.cpu_group)
+        cleanup_colocate_shm_dir(sync_dir)
+        dist.barrier(group=self.cpu_group)
+        if stage1_error is not None:
+            raise stage1_error
+
+        if self.rank == 0:
+            self.logger.info(
+                "Colocated XCCL stage 1 completed in %.2fs",
+                time.perf_counter() - tik,
+            )
 
     @trace_perf("fsdp_engine.update_weights_from_disk", category="io")
     def _update_weights_from_disk_stage(self, meta: WeightUpdateMeta):
