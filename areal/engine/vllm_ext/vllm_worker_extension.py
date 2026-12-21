@@ -265,9 +265,14 @@ class VLLMWorkerExtension:
             group_rank = dist.get_rank(group)
             group_world_size = dist.get_world_size(group)
             device = self.model_runner.device
-            local_device_idx = (
-                device.index if getattr(device, "index", None) is not None else 0
-            )
+            if getattr(device, "type", "cpu") != "cpu":
+                current_platform.set_device(device)
+            if getattr(device, "index", None) is not None:
+                local_device_idx = int(device.index)
+            elif getattr(device, "type", "cpu") != "cpu":
+                local_device_idx = int(current_platform.current_device())
+            else:
+                local_device_idx = 0
             my_host = socket.gethostname()
             my_phys_dev = get_physical_device_id(local_device_idx)
 
