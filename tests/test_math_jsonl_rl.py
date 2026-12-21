@@ -118,6 +118,43 @@ class TestMathJsonlRL(unittest.TestCase):
             math_mod.math_jsonl_reward_fn("p", r"\boxed{42}", [], []),
             0.0,
         )
+        # task_data containing "prompt" must not collide with positional prompt arg
+        orz_task_data = {
+            "prompt": "Solve 1+1",
+            "solutions": [r"\boxed{994}"],
+            "query_id": "q0",
+            "task": "math",
+        }
+        self.assertEqual(
+            math_mod.math_jsonl_reward_fn(
+                "Solve 1+1",
+                r"<think>maybe \boxed{123}</think>So the final answer is \boxed{994}.",
+                [],
+                [],
+                **orz_task_data,
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            math_mod.math_jsonl_reward_fn(
+                "Solve 1+1",
+                r"<think>got \boxed{994}</think>Actually \boxed{123}.",
+                [],
+                [],
+                **orz_task_data,
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            math_mod.math_jsonl_reward_fn(
+                "p",
+                r"scratch \boxed{1} <answer>\boxed{42}</answer>",
+                [],
+                [],
+                answer="42",
+            ),
+            1.0,
+        )
 
     def test_load_math_jsonl_dataset_and_max_length_filter(self):
         rows: list[dict[str, Any]] = [

@@ -53,6 +53,19 @@ def build_input_ids(
     )
 
 
+def _strip_cot_prefix(text: str) -> str:
+    """Drop chain-of-thought prefixes before math answer extraction."""
+    if not isinstance(text, str):
+        return ""
+    think_match = re.search(r"</think>(.*)$", text, re.DOTALL)
+    if think_match and think_match.group(1).strip():
+        return think_match.group(1)
+    answer_match = re.search(r"<answer>\s*(.*?)\s*</answer>", text, re.DOTALL)
+    if answer_match:
+        return answer_match.group(1)
+    return text
+
+
 def _extract_last_boxed(text: str) -> str | None:
     """Extract the last ``\\boxed{...}`` expression (fallback when math_verify is absent)."""
     idx = text.rfind(r"\boxed{")
@@ -115,16 +128,23 @@ def math_jsonl_reward_fn(
     completions: str,
     prompt_ids: list[int],
     completion_ids: list[int],
+    /,
+    *,
     solutions: Any = None,
     answer: Any = None,
     **kwargs: Any,
 ) -> float:
-    """Score math completion against one or more ground-truth solutions."""
+    """Score math completion against one or more ground-truth solutions.
+
+    The first four arguments are positional-only so ``**task_data`` from
+    datasets with a ``"prompt"`` column (such as ORZ-Math) does not collide
+    with the positional ``prompt`` parameter.
+    """
     del prompt, prompt_ids, completion_ids, kwargs
     gts = _normalize_ground_truths(solutions=solutions, answer=answer)
     if not gts:
         return 0.0
-    comp_str = str(completions)
+    comp_str = _strip_cot_prefix(str(completions))
     best = 0.0
     for gt in gts:
         try:

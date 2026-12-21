@@ -1,7 +1,7 @@
 experiment_name: rollpacker-orz-grpo
 trial_name: trial0
 
-seed: 1
+seed: 42
 enable_offload: false
 total_train_epochs: 1
 total_train_steps: 100
@@ -99,7 +99,7 @@ actor:
   kl_ctl: 0.0
   ppo_n_minibatches: 1
   recompute_logprob: true
-  use_decoupled_loss: true
+  use_decoupled_loss: false
   reward_norm:
     mean_level: group
     std_level: group
