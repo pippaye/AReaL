@@ -268,10 +268,11 @@ def test_native_fsdp_cpu_offload_and_onload_buffer_reuse():
     engine.logger = MagicMock()
     engine.get_device_stats = MagicMock(return_value=MagicMock())
     engine._native_offloaded_parts = set()
-    engine._native_offload_weight_buffers = []
+    engine._native_offload_weight_flat = None
     engine._native_offloaded_weight_indices = set()
-    engine._native_offload_optim_buffers = {}
+    engine._native_offload_optim_flat = None
     engine._native_offloaded_optim_keys = set()
+    engine._native_offload_chunk_bytes = 256 * 1024 * 1024
 
     # Offloading CPU tensors should cleanly leave them untouched, track parts,
     # and make offload()/onload() idempotent.
@@ -319,7 +320,7 @@ def test_native_fsdp_cpu_offload_and_onload_buffer_reuse():
 
 
 def test_native_offload_real_non_cpu_device_buffer_reuse():
-    """Exercise actual D2H/H2D offload, cached CPU buffer reuse, and CPU-buffer preservation."""
+    """Exercise chunked flat D2H/H2D offload, buffer reuse, oversized & tied weights."""
     if not torch.backends.mps.is_available():
         pytest.skip("MPS accelerator unavailable for non-CPU offload verification")
 
@@ -330,20 +331,24 @@ def test_native_offload_real_non_cpu_device_buffer_reuse():
     class _MixedModel(nn.Module):
         def __init__(self):
             super().__init__()
-            self.fc = nn.Linear(8, 4).to(dev)
-            self.register_buffer("dev_buf", torch.ones(4, device=dev))
+            self.fc = nn.Linear(16, 8).to(dev)  # weight=512B (> chunk_bytes=128)
+            self.fc_small = nn.Linear(4, 4).to(dev)  # weight=64B (<= chunk_bytes)
+            self.tied_alias = self.fc_small.weight  # tied parameter reference
+            self.register_buffer("dev_buf", torch.ones(8, device=dev))
+            self.register_buffer("empty_buf", torch.empty((0, 4), device=dev))
             self.register_buffer("cpu_only_buf", torch.arange(4, device="cpu"))
 
         def forward(self, x):
-            return self.fc(x) * self.dev_buf
+            return (self.fc(x) * self.dev_buf).sum() + self.fc_small(x[:, :4]).sum()
 
     model = _MixedModel()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    x = torch.randn(2, 8, device=dev)
-    model(x).sum().backward()
+    x = torch.randn(2, 16, device=dev)
+    model(x).backward()
     optimizer.step()
 
     w_before = model.fc.weight.detach().cpu().clone()
+    ws_before = model.fc_small.weight.detach().cpu().clone()
     m_before = optimizer.state[model.fc.weight]["exp_avg"].detach().cpu().clone()
 
     engine = object.__new__(FSDPEngine)
@@ -357,10 +362,12 @@ def test_native_offload_real_non_cpu_device_buffer_reuse():
     engine.logger = MagicMock()
     engine.get_device_stats = MagicMock(return_value=MagicMock())
     engine._native_offloaded_parts = set()
-    engine._native_offload_weight_buffers = []
+    engine._native_offload_weight_flat = None
     engine._native_offloaded_weight_indices = set()
-    engine._native_offload_optim_buffers = {}
+    engine._native_offload_optim_flat = None
     engine._native_offloaded_optim_keys = set()
+    # Force multi-chunk flush AND oversized-tensor direct-copy paths
+    engine._native_offload_chunk_bytes = 128
 
     with (
         patch("areal.engine.fsdp_engine.current_platform") as mock_plat,
@@ -368,50 +375,119 @@ def test_native_offload_real_non_cpu_device_buffer_reuse():
     ):
         mock_plat.device_type = "npu"
 
-        # Cycle 1: offload -> all device params/buffers/optim move to CPU; cpu_only_buf stays CPU
+        # Cycle 1: offload -> device params/buffers/optim move to flat CPU buffer; cpu_only_buf stays CPU
         engine.offload()
         assert model.fc.weight.device.type == "cpu"
+        assert model.fc_small.weight.device.type == "cpu"
         assert model.dev_buf.device.type == "cpu"
+        assert model.empty_buf.device.type == "cpu"
         assert model.cpu_only_buf.device.type == "cpu"
         assert optimizer.state[model.fc.weight]["exp_avg"].device.type == "cpu"
-        first_weight_buf_ids = [
-            id(b) for b in engine._native_offload_weight_buffers if b is not None
-        ]
-        first_optim_buf_ids = {
-            k: id(v) for k, v in engine._native_offload_optim_buffers.items()
-        }
-        assert len(first_weight_buf_ids) >= 3  # weight, bias, dev_buf
-        assert len(first_optim_buf_ids) >= 2  # exp_avg, exp_avg_sq
+        assert engine._native_offload_weight_flat is not None
+        assert engine._native_offload_optim_flat is not None
+        first_weight_ptr = engine._native_offload_weight_flat.data_ptr()
+        first_optim_ptr = engine._native_offload_optim_flat.data_ptr()
+        assert torch.allclose(model.fc.weight.detach(), w_before)
+        assert torch.allclose(model.fc_small.weight.detach(), ws_before)
+        assert torch.allclose(optimizer.state[model.fc.weight]["exp_avg"], m_before)
 
         # Cycle 1 onload: device params/buffers/optim return to dev; cpu_only_buf stays CPU!
         engine.onload()
         assert model.fc.weight.device.type == dev.type
+        assert model.fc_small.weight.device.type == dev.type
         assert model.dev_buf.device.type == dev.type
         assert model.cpu_only_buf.device.type == "cpu"
         assert optimizer.state[model.fc.weight]["exp_avg"].device.type == dev.type
         assert torch.allclose(model.fc.weight.detach().cpu(), w_before)
+        assert torch.allclose(model.fc_small.weight.detach().cpu(), ws_before)
         assert torch.allclose(
             optimizer.state[model.fc.weight]["exp_avg"].detach().cpu(), m_before
         )
 
-        # Train one more step, then Cycle 2 offload MUST reuse the exact same CPU buffers!
-        model(x).sum().backward()
+        # Train one more step, then Cycle 2 offload MUST reuse the exact same flat CPU buffers!
+        model(x).backward()
         optimizer.step()
         w_after_step2 = model.fc.weight.detach().cpu().clone()
+        ws_after_step2 = model.fc_small.weight.detach().cpu().clone()
 
         engine.offload()
-        second_weight_buf_ids = [
-            id(b) for b in engine._native_offload_weight_buffers if b is not None
-        ]
-        second_optim_buf_ids = {
-            k: id(v) for k, v in engine._native_offload_optim_buffers.items()
-        }
-        assert second_weight_buf_ids == first_weight_buf_ids
-        assert second_optim_buf_ids == first_optim_buf_ids
+        assert engine._native_offload_weight_flat.data_ptr() == first_weight_ptr
+        assert engine._native_offload_optim_flat.data_ptr() == first_optim_ptr
         assert torch.allclose(model.fc.weight.detach(), w_after_step2)
+        assert torch.allclose(model.fc_small.weight.detach(), ws_after_step2)
 
         engine.onload()
         assert torch.allclose(model.fc.weight.detach().cpu(), w_after_step2)
+        assert torch.allclose(model.fc_small.weight.detach().cpu(), ws_after_step2)
+
+
+def test_colocate_shm_device_staged_roundtrip(tmp_path: Path):
+    """Exercise device-staged ColocateShmWriter with multi-flush, oversized, scalar, and empty tensors."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS accelerator unavailable for device-staged SHM verification")
+
+    dev = torch.device("mps")
+    sync_dir = str(tmp_path / "sync_staged")
+    cpu_tensors = {
+        "small_a": torch.randn(4, 4, dtype=torch.bfloat16),  # 32B
+        "small_b": torch.randn(8, 4, dtype=torch.float32),  # 128B
+        "giant": torch.randn(32, 16, dtype=torch.float32),  # 2048B (> stage cap 256B)
+        "scalar": torch.tensor(2.25, dtype=torch.float32),  # 4B 0-d scalar
+        "empty": torch.empty((0, 4), dtype=torch.bfloat16),  # 0B
+        "tail_c": torch.randn(6, 4, dtype=torch.float16),  # 48B
+        "tail_d": torch.randn(10, 8, dtype=torch.bfloat16),  # 160B (triggers stage rollover)
+    }
+
+    total_bytes = 0
+    for t in cpu_tensors.values():
+        total_bytes = align_offset(total_bytes)
+        total_bytes += t.numel() * t.element_size()
+
+    writer = ColocateShmWriter(
+        sync_dir=sync_dir,
+        device_id="7",
+        total_bytes=total_bytes,
+        max_stage_bytes=256,
+    )
+    for name, t in cpu_tensors.items():
+        writer.write(name, t.to(dev))
+    entries = writer.finalize()
+    assert len(entries) == len(cpu_tensors)
+    assert writer._dev_stage is None
+
+    reader = ColocateShmReader(sync_dir=sync_dir, device_ids=["7"])
+    chunks = plan_packed_chunks(reader.entries, max_chunk_bytes=512)
+    reconstructed: dict[str, torch.Tensor] = {}
+    for chunk in chunks:
+        if chunk.nbytes == 0:
+            for e in chunk.entries:
+                reconstructed[e["name"]] = torch.empty(
+                    tuple(e["shape"]), dtype=getattr(torch, e["dtype"])
+                )
+            continue
+        buf = reader.get_slice(
+            chunk.file_idx, chunk.start_offset, chunk.end_offset
+        ).clone()
+        for e in chunk.entries:
+            t_dtype = getattr(torch, e["dtype"])
+            shape = tuple(e["shape"])
+            if e["nbytes"] == 0:
+                reconstructed[e["name"]] = torch.empty(shape, dtype=t_dtype)
+            else:
+                rel = e["offset"] - chunk.start_offset
+                reconstructed[e["name"]] = (
+                    buf[rel : rel + e["nbytes"]].view(t_dtype).view(shape)
+                )
+
+    assert set(reconstructed.keys()) == set(cpu_tensors.keys())
+    for name, expected in cpu_tensors.items():
+        got = reconstructed[name]
+        assert got.dtype == expected.dtype
+        assert got.shape == expected.shape
+        assert torch.equal(got, expected)
+
+    reader.close(unlink=True)
+    assert not os.path.exists(sync_dir)
 
 
 def test_vllm_launch_server_enforces_sleep_env_on_npu(monkeypatch):
