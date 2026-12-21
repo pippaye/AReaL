@@ -182,7 +182,14 @@ def plan_packed_chunks(
 
 
 class ColocateShmWriter:
-    """Packs one Actor rank's owned tensors into a node-local mmap file."""
+    """Packs one Actor rank's owned tensors into a node-local mmap file.
+
+    When ``max_stage_bytes > 0``, non-CPU tensors are coalesced into a reusable
+    device staging buffer and flushed in bulk to the mmap file (either on
+    explicit :meth:`flush`, when the staging buffer fills, or during
+    :meth:`finalize`). This prevents per-parameter synchronous D2H stalls from
+    serializing distributed all-gathers across ranks.
+    """
 
     def __init__(
         self,
@@ -190,16 +197,21 @@ class ColocateShmWriter:
         device_id: str,
         total_bytes: int,
         alignment: int = _DEFAULT_ALIGNMENT,
+        max_stage_bytes: int = 0,
     ) -> None:
         self.sync_dir = sync_dir
         self.device_id = sanitize_device_id(device_id)
         self.total_bytes = int(total_bytes)
         self.alignment = alignment
+        self.max_stage_bytes = max(0, int(max_stage_bytes))
         self.bin_path = os.path.join(sync_dir, f"dev_{self.device_id}.bin")
         self.meta_path = os.path.join(sync_dir, f"dev_{self.device_id}.json")
         self._fd: int | None = None
         self._mm: mmap.mmap | None = None
         self._buf: torch.Tensor | None = None
+        self._dev_stage: torch.Tensor | None = None
+        self._stage_shm_start = 0
+        self._stage_pos = 0
         self._offset = 0
         self._entries: list[dict[str, Any]] = []
         self._closed = False
@@ -215,8 +227,22 @@ class ColocateShmWriter:
             self._mm = mmap.mmap(self._fd, self.total_bytes, access=mmap.ACCESS_WRITE)
             self._buf = torch.frombuffer(self._mm, dtype=torch.uint8)
 
+    def flush(self) -> None:
+        """Flush any device-staged bytes into the shared-memory mmap in one copy."""
+        if self._dev_stage is None or self._stage_pos <= 0:
+            return
+        if self._buf is None:
+            raise RuntimeError("ColocateShmWriter has no backing SHM buffer to flush.")
+        start = self._stage_shm_start
+        end = start + self._stage_pos
+        self._buf[start:end].copy_(
+            self._dev_stage[: self._stage_pos], non_blocking=False
+        )
+        self._stage_pos = 0
+        self._stage_shm_start = align_offset(self._offset, self.alignment)
+
     def write(self, name: str, tensor: torch.Tensor) -> None:
-        """Copy ``tensor`` directly into the next aligned shared-memory slice."""
+        """Copy ``tensor`` into the next aligned shared-memory slice."""
         if self._closed:
             raise RuntimeError("ColocateShmWriter is already closed.")
 
@@ -233,7 +259,34 @@ class ColocateShmWriter:
                     f"offset={offset} + nbytes={nbytes} > total_bytes={self.total_bytes}"
                 )
             src_u8 = src.reshape(-1).view(torch.uint8)
-            self._buf[offset : offset + nbytes].copy_(src_u8, non_blocking=False)
+            stage_cap = (
+                min(self.total_bytes, self.max_stage_bytes)
+                if (self.max_stage_bytes > 0 and src.device.type != "cpu")
+                else 0
+            )
+            if stage_cap > 0 and nbytes <= stage_cap:
+                if (
+                    self._dev_stage is None
+                    or self._dev_stage.device != src.device
+                    or self._dev_stage.numel() < stage_cap
+                ):
+                    self.flush()
+                    self._dev_stage = torch.empty(
+                        stage_cap, dtype=torch.uint8, device=src.device
+                    )
+                if self._stage_pos == 0:
+                    self._stage_shm_start = offset
+                rel = offset - self._stage_shm_start
+                if rel + nbytes > self._dev_stage.numel():
+                    self.flush()
+                    self._stage_shm_start = offset
+                    rel = 0
+                self._dev_stage[rel : rel + nbytes].copy_(src_u8)
+                self._stage_pos = rel + nbytes
+            else:
+                if self._stage_pos > 0:
+                    self.flush()
+                self._buf[offset : offset + nbytes].copy_(src_u8, non_blocking=False)
             self._offset = offset + nbytes
 
         self._entries.append(
@@ -247,9 +300,11 @@ class ColocateShmWriter:
         )
 
     def finalize(self) -> list[dict[str, Any]]:
-        """Flush mmap and atomically publish the JSON metadata index."""
+        """Flush any staged data, close mmap, and atomically publish JSON index."""
         if self._closed:
             return self._entries
+        self.flush()
+        self._dev_stage = None
         self._release_mapping()
         tmp_path = f"{self.meta_path}.tmp.{os.getpid()}"
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -260,6 +315,8 @@ class ColocateShmWriter:
 
     def abort(self) -> None:
         """Release mapping and remove partial files on error."""
+        self._dev_stage = None
+        self._stage_pos = 0
         self._release_mapping()
         self._closed = True
         for path in (self.bin_path, self.meta_path):

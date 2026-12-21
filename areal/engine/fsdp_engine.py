@@ -272,10 +272,11 @@ class FSDPEngine(TrainEngine):
         self.is_offload: bool = False
         self._offload_depth: int = 0
         self._native_offloaded_parts: set[str] = set()
-        self._native_offload_weight_buffers: list[torch.Tensor | None] = []
+        self._native_offload_weight_flat: torch.Tensor | None = None
         self._native_offloaded_weight_indices: set[int] = set()
-        self._native_offload_optim_buffers: dict[tuple[int, Any], torch.Tensor] = {}
+        self._native_offload_optim_flat: torch.Tensor | None = None
         self._native_offloaded_optim_keys: set[tuple[int, Any]] = set()
+        self._native_offload_chunk_bytes: int = 256 * 1024 * 1024
         self._per_layer_optim_wrapper: PerLayerOptimWrapper | None = None
         self.enable_tree_training: bool = self.config.enable_tree_training
 
@@ -945,8 +946,109 @@ class FSDPEngine(TrainEngine):
         return not is_tms_enabled() and current_platform.device_type == "npu"
 
     @torch.no_grad()
+    def _coalesced_offload_tensors_to_cpu(
+        self,
+        tensors: list[torch.Tensor],
+        flat_attr: str,
+    ) -> list[torch.Tensor]:
+        """Pack device tensors into a reusable flat CPU buffer via chunked D2H.
+
+        Coalescing thousands of sharded tensors into 256 MB contiguous chunks
+        on-device eliminates per-tensor synchronous D2H stream stalls while
+        reusing the same flat host buffer across steps to avoid repeated
+        page faults.
+        """
+        if not tensors:
+            return []
+
+        total_bytes = 0
+        layout: list[tuple[int, int, torch.Size, torch.dtype]] = []
+        first_device: torch.device | None = None
+        has_stageable = False
+        chunk_bytes = max(64, int(getattr(self, "_native_offload_chunk_bytes", 256 * 1024 * 1024)))
+
+        for t in tensors:
+            nbytes = t.numel() * t.element_size()
+            if nbytes == 0:
+                layout.append((0, 0, t.shape, t.dtype))
+                continue
+            offset = align_offset(total_bytes)
+            layout.append((offset, nbytes, t.shape, t.dtype))
+            total_bytes = offset + nbytes
+            if first_device is None:
+                first_device = t.device
+            if nbytes <= chunk_bytes:
+                has_stageable = True
+
+        cpu_flat: torch.Tensor | None = getattr(self, flat_attr, None)
+        if total_bytes > 0:
+            if cpu_flat is None or cpu_flat.numel() < total_bytes:
+                cpu_flat = torch.empty(total_bytes, dtype=torch.uint8, device="cpu")
+                setattr(self, flat_attr, cpu_flat)
+
+        dev_stage: torch.Tensor | None = None
+        stage_cap = 0
+        if total_bytes > 0 and has_stageable and first_device is not None:
+            stage_cap = min(total_bytes, chunk_bytes)
+            dev_stage = torch.empty(stage_cap, dtype=torch.uint8, device=first_device)
+
+        chunk_start: int | None = None
+        chunk_end = 0
+
+        def _flush_stage() -> None:
+            nonlocal chunk_start, chunk_end
+            if dev_stage is None or chunk_start is None or chunk_end <= chunk_start:
+                return
+            assert cpu_flat is not None
+            span = chunk_end - chunk_start
+            cpu_flat[chunk_start:chunk_end].copy_(
+                dev_stage[:span], non_blocking=False
+            )
+            chunk_start = None
+            chunk_end = 0
+
+        try:
+            for t, (offset, nbytes, _shape, _dtype) in zip(tensors, layout):
+                if nbytes == 0:
+                    continue
+                src_u8 = t.detach().contiguous().reshape(-1).view(torch.uint8)
+                if dev_stage is not None and nbytes <= stage_cap:
+                    if t.device != dev_stage.device:
+                        _flush_stage()
+                        dev_stage = torch.empty(
+                            stage_cap, dtype=torch.uint8, device=t.device
+                        )
+                    if chunk_start is None:
+                        chunk_start = offset
+                    rel = offset - chunk_start
+                    if rel + nbytes > stage_cap:
+                        _flush_stage()
+                        chunk_start = offset
+                        rel = 0
+                    dev_stage[rel : rel + nbytes].copy_(src_u8)
+                    chunk_end = offset + nbytes
+                else:
+                    _flush_stage()
+                    assert cpu_flat is not None
+                    cpu_flat[offset : offset + nbytes].copy_(
+                        src_u8, non_blocking=False
+                    )
+            _flush_stage()
+        finally:
+            del dev_stage
+
+        out: list[torch.Tensor] = []
+        for offset, nbytes, shape, dtype in layout:
+            if nbytes == 0:
+                out.append(torch.empty(shape, dtype=dtype, device="cpu"))
+            else:
+                assert cpu_flat is not None
+                out.append(cpu_flat[offset : offset + nbytes].view(dtype).view(shape))
+        return out
+
+    @torch.no_grad()
     def _native_offload_optimizer_to_cpu(self) -> None:
-        """Offload device-resident optimizer states into reusable CPU buffers."""
+        """Offload device-resident optimizer states into a reusable flat CPU buffer."""
         if (
             self.optimizer is None
             or not self.optimizer.state
@@ -954,7 +1056,8 @@ class FSDPEngine(TrainEngine):
         ):
             return
 
-        offloaded_keys: set[tuple[int, Any]] = set()
+        targets: list[tuple[dict[Any, Any], Any, int, bool, torch.Tensor]] = []
+        locals_to_offload: list[torch.Tensor] = []
         for param_group in self.optimizer.param_groups:
             for param in param_group["params"]:
                 state = self.optimizer.state.get(param)
@@ -968,22 +1071,28 @@ class FSDPEngine(TrainEngine):
                     local = value.to_local() if is_dt else value
                     if local.device.type == "cpu":
                         continue
-                    cache_key = (param_id, key)
-                    buf = self._native_offload_optim_buffers.get(cache_key)
-                    if (
-                        buf is None
-                        or buf.shape != local.shape
-                        or buf.dtype != local.dtype
-                    ):
-                        buf = torch.empty(local.shape, dtype=local.dtype, device="cpu")
-                        self._native_offload_optim_buffers[cache_key] = buf
-                    buf.copy_(local, non_blocking=False)
-                    state[key] = (
-                        DTensor(buf, value._spec, requires_grad=value.requires_grad)
-                        if is_dt
-                        else buf
-                    )
-                    offloaded_keys.add(cache_key)
+                    targets.append((state, key, param_id, is_dt, value))
+                    locals_to_offload.append(local)
+
+        cpu_views = self._coalesced_offload_tensors_to_cpu(
+            locals_to_offload, "_native_offload_optim_flat"
+        )
+        locals_to_offload.clear()
+
+        offloaded_keys: set[tuple[int, Any]] = set()
+        for (state, key, param_id, is_dt, orig_value), cpu_view in zip(
+            targets, cpu_views
+        ):
+            state[key] = (
+                DTensor(
+                    cpu_view,
+                    orig_value._spec,
+                    requires_grad=orig_value.requires_grad,
+                )
+                if is_dt
+                else cpu_view
+            )
+            offloaded_keys.add((param_id, key))
 
         self._native_offloaded_optim_keys = offloaded_keys
         self._native_offloaded_parts.add("optimizer")
@@ -1030,17 +1139,52 @@ class FSDPEngine(TrainEngine):
 
     @torch.no_grad()
     def _native_offload_weights_to_cpu(self) -> None:
-        """Offload FSDP2 sharded parameters/buffers via ``model._apply``."""
+        """Offload FSDP2 sharded parameters/buffers via flat D2H + ``model._apply``."""
         if self.model is None or "weights" in self._native_offloaded_parts:
             return
 
         for param in self.model.parameters():
             if param.grad is not None:
                 param.grad = None
+        for module in self.model.modules():
+            reshard = getattr(module, "reshard", None)
+            if callable(reshard):
+                reshard()
+
+        seen_ids: set[int] = set()
+        tensor_ids: list[int] = []
+        locals_to_offload: list[torch.Tensor] = []
+
+        def _collect_tensor(tensor: torch.Tensor | None) -> None:
+            if tensor is None:
+                return
+            tid = id(tensor)
+            if tid in seen_ids:
+                return
+            is_dt = isinstance(tensor, DTensor)
+            local = tensor.to_local() if is_dt else tensor
+            if local.device.type == "cpu":
+                return
+            seen_ids.add(tid)
+            tensor_ids.append(tid)
+            locals_to_offload.append(local)
+
+        for module in self.model.modules():
+            for param in module._parameters.values():
+                _collect_tensor(param)
+            for buf in module._buffers.values():
+                _collect_tensor(buf)
+
+        cpu_views = self._coalesced_offload_tensors_to_cpu(
+            locals_to_offload, "_native_offload_weight_flat"
+        )
+        # Drop references to device tensors BEFORE model._apply so
+        # torch.utils.swap_tensors sees clean reference counts and frees storage.
+        locals_to_offload.clear()
+        cpu_map = dict(zip(tensor_ids, cpu_views))
 
         cursor = 0
         offloaded_indices: set[int] = set()
-        buffers = self._native_offload_weight_buffers
 
         def _offload_tensor(tensor: torch.Tensor) -> torch.Tensor:
             nonlocal cursor
@@ -1050,13 +1194,9 @@ class FSDPEngine(TrainEngine):
             local = tensor.to_local() if is_dt else tensor
             if local.device.type == "cpu":
                 return tensor
-            while len(buffers) <= idx:
-                buffers.append(None)
-            buf = buffers[idx]
-            if buf is None or buf.shape != local.shape or buf.dtype != local.dtype:
-                buf = torch.empty(local.shape, dtype=local.dtype, device="cpu")
-                buffers[idx] = buf
-            buf.copy_(local, non_blocking=False)
+            buf = cpu_map.get(id(tensor))
+            if buf is None:
+                buf = local.to("cpu", non_blocking=False)
             offloaded_indices.add(idx)
             if is_dt:
                 return DTensor(buf, tensor._spec, requires_grad=tensor.requires_grad)
@@ -1107,7 +1247,6 @@ class FSDPEngine(TrainEngine):
             self._native_offload_optimizer_to_cpu()
         if "weights" in to_offload:
             self._native_offload_weights_to_cpu()
-        gc.collect()
         current_platform.clear_memory()
         dist.barrier(group=self.cpu_group)
         if self.rank == 0:
@@ -1145,9 +1284,11 @@ class FSDPEngine(TrainEngine):
             return
 
         if self._use_native_cpu_offload():
-            self.get_device_stats().log("before offload model")
+            if self.rank == 0:
+                self.get_device_stats().log("before offload model")
             self._native_offload_parts({"optimizer", "weights"})
-            self.get_device_stats().log("after offload model")
+            if self.rank == 0:
+                self.get_device_stats().log("after offload model")
             self.is_offload = True
             return
 
@@ -1178,7 +1319,8 @@ class FSDPEngine(TrainEngine):
 
         if self._use_native_cpu_offload():
             self._native_onload_parts({"weights", "optimizer"})
-            self.get_device_stats().log("after onload model")
+            if self.rank == 0:
+                self.get_device_stats().log("after onload model")
             self.is_offload = False
             return
 
@@ -1952,12 +2094,12 @@ class FSDPEngine(TrainEngine):
 
         if meta.colocate_stage == 0:
             tik = time.perf_counter()
-            if self._use_native_cpu_offload():
-                self._native_offload_parts({"optimizer"})
-            elif self.model is not None:
+            if self.model is not None:
                 for param in self.model.parameters():
                     if param.grad is not None:
                         param.grad = None
+            if self._use_native_cpu_offload():
+                self._native_offload_parts({"optimizer"})
 
             if self.config.use_lora:
                 named_params = [
@@ -1986,17 +2128,33 @@ class FSDPEngine(TrainEngine):
                     owned_total_bytes = align_offset(owned_total_bytes)
                     owned_total_bytes += param_nbytes[idx]
 
+            # Stage owned compute-dtype tensors on-device and flush in parallel
+            # across ranks so synchronous D2H never serializes FSDP all-gathers.
+            max_stage_bytes = 3 * 1024 * 1024 * 1024
             local_dev = current_platform.current_device()
             phys_dev = get_physical_device_id(local_dev)
             writer = ColocateShmWriter(
                 sync_dir=sync_dir,
                 device_id=phys_dev,
                 total_bytes=owned_total_bytes,
+                max_stage_bytes=max_stage_bytes,
             )
+            rank_staged = [0] * self.world_size
             try:
                 for idx, (name, param) in enumerate(named_params):
+                    owner = owners[idx]
+                    p_bytes = param_nbytes[idx]
+                    if p_bytes > 0:
+                        next_staged = align_offset(rank_staged[owner]) + p_bytes
+                        if rank_staged[owner] > 0 and next_staged > max_stage_bytes:
+                            writer.flush()
+                            rank_staged = [0] * self.world_size
+                            next_staged = p_bytes
+                        rank_staged[owner] = (
+                            next_staged if p_bytes <= max_stage_bytes else 0
+                        )
                     tensor = self._get_full_tensor(param)
-                    if owners[idx] == self.rank:
+                    if owner == self.rank:
                         tensor = self._cast_to_compute_dtype(tensor)
                         writer.write(name, tensor)
                     del tensor
