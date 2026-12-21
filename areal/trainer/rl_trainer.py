@@ -880,7 +880,11 @@ class PPOTrainer:
                             workflow=workflow,
                             workflow_kwargs=workflow_kwargs,
                             group_size=config.gconfig.n_samples,
-                            extra_samples=config.rollpacker.extra_samples,
+                            extra_samples=(
+                                config.rollpacker.extra_samples
+                                if rollpacker_round.speculative
+                                else 0
+                            ),
                             expected_version=self.rollout.get_version(),
                             target=self._rollpacker_stream.batch_size,
                             cleanup_timeout=config.rollpacker.cleanup_timeout,

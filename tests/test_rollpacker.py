@@ -576,6 +576,33 @@ class TestRollPackerConfigDefaults(unittest.TestCase):
         self.assertIs(fresh_app.added[0][1]["registry"], reg)
         self.assertIs(fresh_app.added[0][1]["request_ids"], req_ids)
 
+    def test_trainer_disables_extra_samples_on_non_speculative_rounds(self):
+        import ast
+        from types import SimpleNamespace
+
+        src = (ROOT / "areal/trainer/rl_trainer.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        call_node = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "rollout_packed_round"
+        )
+        kw = next(k for k in call_node.keywords if k.arg == "extra_samples")
+        expr = compile(ast.Expression(body=kw.value), "<rl_trainer>", "eval")
+
+        cfg = SimpleNamespace(rollpacker=SimpleNamespace(extra_samples=2))
+        short_round = SimpleNamespace(speculative=True)
+        long_round = SimpleNamespace(speculative=False)
+
+        self.assertEqual(
+            eval(expr, {}, {"config": cfg, "rollpacker_round": short_round}), 2
+        )
+        self.assertEqual(
+            eval(expr, {}, {"config": cfg, "rollpacker_round": long_round}), 0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
