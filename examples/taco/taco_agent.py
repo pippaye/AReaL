@@ -419,27 +419,30 @@ class TacoAgent:
             reasoning_content = getattr(msg, "reasoning_content", None)
             tool_calls = getattr(msg, "tool_calls", None) or []
 
-            assistant_entry: dict[str, Any] = {"role": "assistant", "content": content}
-            if reasoning_content is not None:
-                assistant_entry["reasoning_content"] = reasoning_content
-            if tool_calls:
-                serialized_tcs = []
-                for tc in tool_calls:
-                    fn = getattr(tc, "function", None)
-                    serialized_tcs.append(
-                        {
-                            "id": getattr(tc, "id", None)
-                            or f"call_{turn}_{tool_calls_count}",
-                            "type": getattr(tc, "type", "function"),
-                            "function": {
-                                "name": getattr(fn, "name", "") if fn else "",
-                                "arguments": getattr(fn, "arguments", "{}")
-                                if fn
-                                else "{}",
-                            },
-                        }
-                    )
-                assistant_entry["tool_calls"] = serialized_tcs
+            if hasattr(msg, "model_dump"):
+                assistant_entry: dict[str, Any] = msg.model_dump(exclude_none=True)
+            else:
+                assistant_entry = {"role": "assistant", "content": content}
+                if reasoning_content is not None:
+                    assistant_entry["reasoning_content"] = reasoning_content
+                if tool_calls:
+                    serialized_tcs = []
+                    for tc in tool_calls:
+                        fn = getattr(tc, "function", None)
+                        serialized_tcs.append(
+                            {
+                                "id": getattr(tc, "id", None)
+                                or f"call_{turn}_{tool_calls_count}",
+                                "type": getattr(tc, "type", "function"),
+                                "function": {
+                                    "name": getattr(fn, "name", "") if fn else "",
+                                    "arguments": getattr(fn, "arguments", "{}")
+                                    if fn
+                                    else "{}",
+                                },
+                            }
+                        )
+                    assistant_entry["tool_calls"] = serialized_tcs
             messages.append(assistant_entry)
 
             extracted = extract_python_code(content)
@@ -449,7 +452,7 @@ class TacoAgent:
             if not tool_calls:
                 break
 
-            for tc in assistant_entry["tool_calls"]:
+            for tc in assistant_entry.get("tool_calls") or []:
                 tool_calls_count += 1
                 tc_id = str(tc["id"])
                 fn_name = str(tc["function"]["name"])

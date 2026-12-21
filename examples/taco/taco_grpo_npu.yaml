@@ -53,7 +53,9 @@ rollout:
   request_timeout: 7200.0
   agent:
     mode: inline
-    export_style: individual
+    chat_template_type: concat
+    export_style: concat
+    keep_all_reasoning: true
     turn_discount: 1.0
     engine_max_tokens: 32768
     session_timeout_seconds: 7200
@@ -106,10 +108,12 @@ actor:
   ppo_n_minibatches: 1
   recompute_logprob: true
   use_decoupled_loss: false
-  reward_norm: null
-  adv_norm:
-    mean_level: batch
-    std_level: batch
+  reward_norm:
+    mean_level: group
+    std_level: group
+    group_size: ${gconfig.n_samples}
+    std_unbiased: true
+  adv_norm: null
   weight_update_mode: xccl
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
