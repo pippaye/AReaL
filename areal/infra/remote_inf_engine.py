@@ -711,6 +711,7 @@ class RemoteInfEngine(InferenceEngine):
         workflow_kwargs: dict[str, Any] | None,
         group_size: int = 1,
         proxy_addr: str | None = None,
+        rollpacker_kwargs: dict[str, Any] | None = None,
     ) -> RolloutWorkflow:
         resolved: RolloutWorkflow
 
@@ -833,8 +834,22 @@ class RemoteInfEngine(InferenceEngine):
                 )
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
-        # Wrap with GroupedRolloutWorkflow if group_size > 1
-        if group_size > 1:
+        # Wrap with PackedGroupedRolloutWorkflow or GroupedRolloutWorkflow
+        if rollpacker_kwargs is not None:
+            from areal.rollpacker.workflow import PackedGroupedRolloutWorkflow
+
+            resolved = PackedGroupedRolloutWorkflow(
+                resolved,
+                group_size,
+                self.logger,
+                extra_samples=int(rollpacker_kwargs.get("extra_samples", 0)),
+                expected_version=rollpacker_kwargs.get("expected_version"),
+                cleanup_timeout=float(
+                    rollpacker_kwargs.get("cleanup_timeout", 30.0)
+                ),
+                scope=rollpacker_kwargs.get("scope"),
+            )
+        elif group_size > 1:
             resolved = GroupedRolloutWorkflow(resolved, group_size, self.logger)
 
         return resolved
@@ -992,16 +1007,36 @@ class RemoteInfEngine(InferenceEngine):
             )
 
             # Loop until the generation is complete
-            result = await arequest_with_retry(
-                session=session,
-                addr=server_addr,
-                endpoint=http_req.endpoint,
-                payload=http_req.payload,
-                method=http_req.method,
-                max_retries=self.config.request_retries,
-                timeout=self.config.request_timeout,
-                headers=http_req.headers,
+            gen_task = asyncio.create_task(
+                arequest_with_retry(
+                    session=session,
+                    addr=server_addr,
+                    endpoint=http_req.endpoint,
+                    payload=http_req.payload,
+                    method=http_req.method,
+                    max_retries=self.config.request_retries,
+                    timeout=self.config.request_timeout,
+                    headers=http_req.headers,
+                )
             )
+            try:
+                result = await gen_task
+            except asyncio.CancelledError:
+                gen_task.cancel()
+                await asyncio.gather(gen_task, return_exceptions=True)
+                await self._abort_attempt(session, server_addr, req.rid)
+                raise
+            except aiohttp.ClientResponseError as exc:
+                from areal.rollpacker.cancellation import (
+                    RollPackerScopeClosed,
+                    rollpacker_scope,
+                )
+
+                if exc.status == 409 and rollpacker_scope.get() is not None:
+                    raise RollPackerScopeClosed(
+                        f"RollPacker scope closed by server: {rollpacker_scope.get()}"
+                    ) from exc
+                raise
 
             # Assert response is JSON dict (not text/binary from error pages)
             if not isinstance(result, dict):
@@ -1250,6 +1285,85 @@ class RemoteInfEngine(InferenceEngine):
             self.config.request_retries,
         )
 
+    async def _abort_attempt(
+        self,
+        session: aiohttp.ClientSession,
+        server_addr: str,
+        request_id: str | None,
+    ) -> None:
+        """Best-effort abort of an in-flight backend request on task cancellation."""
+        if not request_id:
+            return
+        build_abort = getattr(self.backend, "build_abort_request", None)
+        if build_abort is None:
+            return
+        http_req = build_abort(str(request_id))
+        try:
+            await asyncio.shield(
+                arequest_with_retry(
+                    session=session,
+                    addr=server_addr,
+                    endpoint=http_req.endpoint,
+                    payload=http_req.payload,
+                    method=http_req.method,
+                    max_retries=1,
+                    timeout=min(5.0, float(self.config.request_timeout)),
+                    headers=http_req.headers,
+                )
+            )
+        except Exception as exc:
+            self.logger.debug(
+                "Best-effort abort for request %s on %s failed: %s",
+                request_id,
+                server_addr,
+                exc,
+            )
+
+    def cancel_tasks(
+        self, task_ids: list[int] | set[int], timeout: float = 30.0
+    ) -> None:
+        """Cancel queued or running workflow tasks on this engine."""
+        self.workflow_executor.cancel_tasks(set(task_ids), timeout=timeout)
+
+    def set_temporary_capacity(self, capacity: int | None) -> None:
+        """Temporarily override local staleness capacity for a speculative round."""
+        self.workflow_executor.set_temporary_capacity(capacity)
+
+    def rollpacker_control(
+        self, action: str, scope: str, timeout: float = 30.0
+    ) -> list[Any]:
+        """Issue a RollPacker scope control request (close/cancel/finish) to all servers."""
+        build_ctrl = getattr(self.backend, "build_rollpacker_control_request", None)
+        if build_ctrl is None:
+            raise NotImplementedError(
+                f"Backend {type(self.backend).__name__} does not support RollPacker control"
+            )
+        req = build_ctrl(action=action, scope=scope, timeout=timeout)
+        req_timeout = max(5.0, float(timeout) + 5.0)
+
+        async def _fn() -> list[Any]:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=req_timeout),
+                read_bufsize=1024 * 1024 * 10,
+                connector=get_default_connector(),
+            ) as session:
+                jobs = [
+                    arequest_with_retry(
+                        session=session,
+                        addr=addr,
+                        endpoint=req.endpoint,
+                        payload=req.payload,
+                        method=req.method,
+                        max_retries=1,
+                        timeout=req_timeout,
+                        headers=req.headers,
+                    )
+                    for addr in self.addresses
+                ]
+                return list(await asyncio.gather(*jobs))
+
+        return uvloop.run(_fn())
+
     def submit(
         self,
         data: dict[str, Any],
@@ -1261,6 +1375,7 @@ class RemoteInfEngine(InferenceEngine):
         callback_addr: str | None = None,
         is_eval: bool = False,
         proxy_addr: str | None = None,
+        rollpacker_kwargs: dict[str, Any] | None = None,
     ) -> int:
         """Submit a request to the inference engine and return immediately.
 
@@ -1285,6 +1400,10 @@ class RemoteInfEngine(InferenceEngine):
         proxy_addr : str, optional
             HTTP address of the proxy server for AgentWorkflow. If provided,
             AgentWorkflow will use this proxy instead of a local one.
+        rollpacker_kwargs : Dict[str, Any], optional
+            Optional RollPacker parameters (extra_samples, expected_version,
+            cleanup_timeout, scope) to wrap the workflow with
+            PackedGroupedRolloutWorkflow.
         """
         if workflow is None and (
             self.config.agent is None or self.config.agent.mode != "online"
@@ -1297,7 +1416,11 @@ class RemoteInfEngine(InferenceEngine):
 
         # Resolve workflow to a RolloutWorkflow instance
         resolved_workflow = self._resolve_workflow(
-            workflow, workflow_kwargs, group_size, proxy_addr=proxy_addr
+            workflow,
+            workflow_kwargs,
+            group_size,
+            proxy_addr=proxy_addr,
+            rollpacker_kwargs=rollpacker_kwargs,
         )
         resolved_should_accept_fn = self._resolve_should_accept_fn(should_accept_fn)
 

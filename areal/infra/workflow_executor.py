@@ -341,6 +341,39 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         """Remove a registered callback for a task (e.g., on timeout)."""
         self._task_callbacks.pop(task_id, None)
 
+    def cancel_tasks(self, task_ids: set[int], timeout: float = 30.0) -> None:
+        """Cancel pending/running tasks and drop any unclaimed results for ``task_ids``."""
+        if not task_ids:
+            return
+        with self._input_lock:
+            kept: deque[TInput] = deque()
+            removed = 0
+            for item in self._pending_inputs:
+                if item.task_id in task_ids:
+                    removed += 1
+                    self._task_callbacks.pop(item.task_id, None)
+                    self._active_task_ids.discard(item.task_id)
+                else:
+                    kept.append(item)
+            self._pending_inputs = kept
+            for _ in range(removed):
+                self.staleness_manager.on_rollout_dequeued()
+
+        for tid in task_ids:
+            self._task_callbacks.pop(tid, None)
+
+        dropped = self.runner.cancel_tasks(task_ids, timeout=timeout)
+        for _ in range(dropped):
+            self.staleness_manager.on_rollout_cancelled()
+
+        with self._result_lock:
+            for tid in task_ids:
+                self._pending_results.pop(tid, None)
+                self._active_task_ids.discard(tid)
+            self._result_cv.notify_all()
+        with self._input_cv:
+            self._input_cv.notify_all()
+
     def _send_callback(self, addr: str, task_id: int, result: TResult):
         """Send task result to callback address (fire-and-forget)."""
 
@@ -1082,6 +1115,19 @@ class WorkflowExecutor:
         if tracer is not None:
             tracer.flush(force=True)
 
+    def cancel_tasks(self, task_ids: set[int], timeout: float = 30.0) -> None:
+        """Cancel queued or running tasks matching ``task_ids``."""
+        if self._dispatcher is not None:
+            self._dispatcher.cancel_tasks(task_ids, timeout=timeout)
+
+    def set_temporary_capacity(self, capacity: int | None) -> None:
+        """Temporarily override local staleness manager capacity."""
+        if self._staleness_manager is not None:
+            self._staleness_manager.set_temporary_capacity(capacity)
+        if self._dispatcher is not None:
+            with self._dispatcher._input_cv:
+                self._dispatcher._input_cv.notify_all()
+
     def get_capacity(self):
         """Get current available capacity for new rollouts.
 
@@ -1222,7 +1268,15 @@ class WorkflowExecutor:
                     )
                 return None
 
+            except asyncio.CancelledError:
+                manager.on_rollout_cancelled()
+                raise
             except Exception as exc:  # pragma: no cover - workflow execution errors
+                from areal.rollpacker.cancellation import RollPackerScopeClosed
+
+                if isinstance(exc, RollPackerScopeClosed):
+                    manager.on_rollout_cancelled()
+                    raise asyncio.CancelledError from exc
                 manager.on_rollout_rejected()
                 stats_tracker.get("rollout").scalar(rejected=1)
                 trace_session_event(

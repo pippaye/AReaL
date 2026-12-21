@@ -30,8 +30,17 @@ except ImportError:
     from vllm.entrypoints.openai.utils import validate_json_request
     from vllm.entrypoints.utils import cli_env_setup, load_aware_call, with_cancellation
 
+from areal.rollpacker.cancellation import (
+    ROLLPACKER_TIMEOUT_S,
+    ScopeCancellationMiddleware,
+    ScopeCancellationRegistry,
+)
+
 # AReaL's own router for custom endpoints (replaces vLLM's removed global router)
 router = APIRouter()
+
+_rollpacker_registry = ScopeCancellationRegistry()
+_rollpacker_request_ids: dict[str, set[str]] = {}
 
 
 logger = init_logger("areal_vllm_server")
@@ -406,6 +415,80 @@ async def areal_abort_request(request_id: str, raw_request: Request):
     return JSONResponse({"status": "ok", "aborted": targets})
 
 
+async def _abort_and_quiesce_scope(llm, scope: str, timeout: float) -> None:
+    """Abort all requests associated with ``scope`` and wait for vLLM to drain."""
+    req_ids = _rollpacker_request_ids.pop(scope, set())
+    all_targets: list[str] = []
+    seen: set[str] = set()
+    for rid in req_ids:
+        for target in _resolve_abort_targets(llm, rid):
+            if target not in seen:
+                seen.add(target)
+                all_targets.append(target)
+    if all_targets:
+        try:
+            await llm.abort(all_targets)
+        except TypeError:
+            for target in all_targets:
+                await llm.abort(target)
+        except Exception as exc:
+            logger.debug("RollPacker scope abort(%s) ignored error: %s", scope, exc)
+
+    output_processor = getattr(llm, "output_processor", None)
+    if output_processor is not None and hasattr(
+        output_processor, "has_unfinished_requests"
+    ):
+        import time
+
+        deadline = time.monotonic() + max(0.1, timeout)
+        while output_processor.has_unfinished_requests():
+            # ScopeCancellationRegistry holds the exclusive gate with zero foreign
+            # tasks here, so any remaining EngineCore requests belong to this scope.
+            req_states = getattr(output_processor, "request_states", None)
+            if isinstance(req_states, dict) and req_states:
+                stragglers = [str(k) for k in list(req_states.keys())]
+                try:
+                    await llm.abort(stragglers)
+                except TypeError:
+                    for target in stragglers:
+                        await llm.abort(target)
+                except Exception as exc:
+                    logger.debug(
+                        "RollPacker straggler abort(%s) ignored error: %s", scope, exc
+                    )
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"vLLM did not quiesce unfinished requests for scope {scope}"
+                )
+            await asyncio.sleep(0.02)
+
+
+@router.post("/areal_rollpacker/{action}")
+async def areal_rollpacker_control(action: str, raw_request: Request):
+    """Fence, cancel, or confirm quiesce for a RollPacker speculative scope."""
+    body = await raw_request.json()
+    scope = str(body.get("scope") or "").strip()
+    timeout = float(body.get("timeout", ROLLPACKER_TIMEOUT_S))
+    if not scope:
+        return JSONResponse({"error": "missing scope"}, status_code=400)
+    if action == "close":
+        return JSONResponse(_rollpacker_registry.close(scope))
+    if action not in ("cancel", "finish"):
+        return JSONResponse({"error": f"unknown action: {action}"}, status_code=400)
+    llm = raw_request.app.state.engine_client
+
+    async def _confirm():
+        await _abort_and_quiesce_scope(llm, scope, timeout)
+
+    result = await _rollpacker_registry.cancel(
+        scope,
+        timeout,
+        confirm=_confirm,
+        cancel_tasks=(action == "cancel"),
+    )
+    return JSONResponse(result)
+
+
 async def _wait_if_paused():
     """Wait if generation is paused."""
     if not _generation_run_event.is_set():
@@ -459,6 +542,11 @@ if __name__ == "__main__":
         ]
         # Include AReaL's router with custom endpoints + overridden /v1/completions
         app.include_router(router)
+        app.add_middleware(
+            ScopeCancellationMiddleware,
+            registry=_rollpacker_registry,
+            request_ids=_rollpacker_request_ids,
+        )
         return app
 
     # Patch build_app so run_server uses our version

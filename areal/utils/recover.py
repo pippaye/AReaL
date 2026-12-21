@@ -48,6 +48,7 @@ class RecoverInfo:
     stats_logger_info: dict
     dataloader_info: dict | list[dict]
     checkpoint_info: dict
+    rollpacker_info: dict | None = None
 
     def dump(self, dump_dir: str):
         # Dumps the recover info to multiple files in `dump_dir`:
@@ -92,6 +93,11 @@ class RecoverInfo:
         with open(dataloader_info_path, "wb") as f:
             pickle.dump(dataloader_info, f)
 
+        if self.rollpacker_info is not None:
+            rollpacker_info_path = os.path.join(dump_dir, "rollpacker_info.pkl")
+            with open(rollpacker_info_path, "wb") as f:
+                pickle.dump(self.rollpacker_info, f)
+
     @classmethod
     def load(cls, load_dir: str):
         # Loads the recover info from multiple files in `load_dir`:
@@ -135,6 +141,12 @@ class RecoverInfo:
                         )
                         dataloader_info = dataloader_info[dist.get_rank()]
 
+            rollpacker_info = None
+            rollpacker_info_path = os.path.join(load_dir, "rollpacker_info.pkl")
+            if os.path.exists(rollpacker_info_path):
+                with open(rollpacker_info_path, "rb") as f:
+                    rollpacker_info = pickle.load(f)
+
             return cls(
                 last_step_info=last_step_info,
                 saver_info=saver_info,
@@ -142,6 +154,7 @@ class RecoverInfo:
                 stats_logger_info=stats_logger_info,
                 dataloader_info=dataloader_info,
                 checkpoint_info=checkpoint_info,
+                rollpacker_info=rollpacker_info,
             )
         except Exception as e:
             logger.error(f"Failed to load recover info from {load_dir}: {e}")
@@ -230,6 +243,7 @@ class RecoverHandler:
         tokenizer: PreTrainedTokenizerFast | None = None,
         processor: AutoProcessor | None = None,
         base_model_path: str | None = None,
+        rollpacker_stream: Any = None,
     ):
         if self.config.mode in ("disabled", "off"):
             return
@@ -260,6 +274,9 @@ class RecoverHandler:
             stats_logger_info=stats_logger.state_dict(),
             dataloader_info=dataloader.state_dict(),
             checkpoint_info=self.freq_ctl.state_dict(),
+            rollpacker_info=rollpacker_stream.state_dict()
+            if rollpacker_stream is not None
+            else None,
         )
 
         recover_info_path = self.recover_info_path(
@@ -279,6 +296,7 @@ class RecoverHandler:
         inference_engine: InferenceEngine | None = None,
         weight_update_meta: WeightUpdateMeta | None = None,
         inference_engine_update_from: str = "default",
+        rollpacker_stream: Any = None,
     ) -> RecoverInfo | None:
         if self.config.mode in ("disabled", "off"):
             return
@@ -307,7 +325,14 @@ class RecoverHandler:
             self.freq_ctl.load_state_dict(recover_info.checkpoint_info)
             evaluator.load_state_dict(recover_info.evaluator_info)
             stats_logger.load_state_dict(recover_info.stats_logger_info)
-            dataloader.load_state_dict(recover_info.dataloader_info)
+            if rollpacker_stream is not None:
+                if recover_info.rollpacker_info is None:
+                    raise InValidRecoverInfo(
+                        "RollPacker recovery checkpoint missing rollpacker_info.pkl"
+                    )
+                rollpacker_stream.load_state_dict(recover_info.rollpacker_info)
+            else:
+                dataloader.load_state_dict(recover_info.dataloader_info)
 
             for name, engine_ in normalized_engine.items():
                 self._load_checkpoint(engine_, name=name)

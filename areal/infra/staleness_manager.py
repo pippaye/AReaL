@@ -65,6 +65,12 @@ class StalenessManager:
         # Thread-safe access to rollout statistics
         self.lock = Lock()
         self.rollout_stat = RolloutStat()
+        self._temp_capacity_override: int | None = None
+
+    def set_temporary_capacity(self, capacity: int | None) -> None:
+        """Temporarily override concurrency+staleness capacity for a speculative round."""
+        with self.lock:
+            self._temp_capacity_override = capacity
 
     def get_pending_limit(self) -> int:
         """Get the maximum number of pending rollouts allowed.
@@ -97,6 +103,8 @@ class StalenessManager:
         the maximum allowed staleness.
         """
         with self.lock:
+            if self._temp_capacity_override is not None:
+                return self._temp_capacity_override - self.rollout_stat.running
             current_version = self.version_provider.get_version()
             # Calculate concurrency-based capacity
             max_concurrent_rollouts = max(1, self.max_concurrent_rollouts)
@@ -164,6 +172,16 @@ class StalenessManager:
         with self.lock:
             self.rollout_stat.running -= 1
             self.rollout_stat.rejected += 1
+
+    def on_rollout_cancelled(self) -> None:
+        """Callback when a running rollout is cancelled early."""
+        with self.lock:
+            self.rollout_stat.running = max(0, self.rollout_stat.running - 1)
+
+    def on_rollout_dequeued(self) -> None:
+        """Callback when a pending rollout is removed before submission."""
+        with self.lock:
+            self.rollout_stat.enqueued = max(0, self.rollout_stat.enqueued - 1)
 
     def get_stats(self) -> RolloutStat:
         """Get a snapshot of current rollout statistics.

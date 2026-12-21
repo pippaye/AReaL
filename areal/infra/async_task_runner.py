@@ -210,6 +210,12 @@ class AsyncTaskRunner(Generic[T]):
         self._active_task_ids: set[int] = set()
         self._active_task_ids_lock = threading.Lock()
 
+        # Running task tracking & explicit task cancellation (for RollPacker)
+        self._running_tasks: dict[str, _Task[T]] = {}
+        self._cancelled_task_ids: set[int] = set()
+        self._dropped_cancelled_ids: set[int] = set()
+        self._cancelled_lock = threading.Lock()
+
         # Will be set in initialize()
         self.logger = None
         self.thread: threading.Thread | None = None
@@ -321,6 +327,7 @@ class AsyncTaskRunner(Generic[T]):
         self._input_event.set()
 
         running_tasks: dict[str, _Task[T]] = {}
+        self._running_tasks = running_tasks
 
         try:
             while not self.exiting.is_set():
@@ -349,10 +356,15 @@ class AsyncTaskRunner(Generic[T]):
                 for async_task in done:
                     tid = async_task.get_name()
                     task_obj = running_tasks.pop(tid)
+                    cancelled_skip = False
                     try:
                         result = await async_task
                     except asyncio.CancelledError:
-                        if self.logger:
+                        with self._cancelled_lock:
+                            cancelled_skip = (
+                                task_obj.task_input.task_id in self._cancelled_task_ids
+                            )
+                        if not cancelled_skip and self.logger:
                             self.logger.warning(
                                 f"Task {tid} was cancelled. None will be returned"
                             )
@@ -365,6 +377,11 @@ class AsyncTaskRunner(Generic[T]):
                                 exc_info=True,
                             )
                         result = None
+
+                    if cancelled_skip:
+                        with self._active_task_ids_lock:
+                            self._active_task_ids.discard(task_obj.task_input.task_id)
+                        continue
 
                     try:
                         # Place result in output queue
@@ -427,6 +444,13 @@ class AsyncTaskRunner(Generic[T]):
 
             tid = str(task_input.task_id)
 
+            with self._cancelled_lock:
+                if task_input.task_id in self._cancelled_task_ids:
+                    self._dropped_cancelled_ids.add(task_input.task_id)
+                    with self._active_task_ids_lock:
+                        self._active_task_ids.discard(task_input.task_id)
+                    continue
+
             # Note: Duplicate checking is now done in submit() method
             # This check here is defensive in case of threading issues
             if tid in running_tasks:
@@ -471,6 +495,67 @@ class AsyncTaskRunner(Generic[T]):
             if self.input_queue.qsize() > 0 or self.exiting.is_set():
                 return
             await self._input_event.wait()
+
+    def cancel_tasks(self, task_ids: set[int], timeout: float = 30.0) -> int:
+        """Cancel queued or running tasks matching ``task_ids`` and await exit.
+
+        Returns the number of submitted tasks dropped from ``input_queue``
+        before their coroutine ever started (so callers can release their
+        ``running`` accounting).
+        """
+        if not task_ids:
+            return 0
+        with self._cancelled_lock:
+            self._cancelled_task_ids.update(task_ids)
+
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return 0
+
+        async def _cancel_on_loop() -> int:
+            # First drop any matching items still sitting in input_queue without
+            # disturbing non-matching items.
+            kept: list[_TaskInput[T]] = []
+            dropped = 0
+            while True:
+                try:
+                    item = self.input_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item.task_id in task_ids:
+                    dropped += 1
+                    with self._active_task_ids_lock:
+                        self._active_task_ids.discard(item.task_id)
+                else:
+                    kept.append(item)
+            for item in kept:
+                self.input_queue.put_nowait(item)
+
+            running = self._running_tasks
+            targets = []
+            for tid in task_ids:
+                obj = running.get(str(tid))
+                if obj is not None and not obj.task.done():
+                    obj.task.cancel()
+                    targets.append(obj.task)
+            if targets:
+                _, pending = await asyncio.wait(targets, timeout=timeout)
+                if pending:
+                    raise TimeoutError(
+                        f"Timed out waiting for {len(pending)} cancelled tasks to exit"
+                    )
+            # Yield one loop tick so _run_async_loop processes completed cancellations
+            await asyncio.sleep(0)
+            with self._cancelled_lock:
+                for tid in task_ids:
+                    if tid in self._dropped_cancelled_ids:
+                        self._dropped_cancelled_ids.discard(tid)
+                        dropped += 1
+                self._cancelled_task_ids.difference_update(task_ids)
+            return dropped
+
+        fut = asyncio.run_coroutine_threadsafe(_cancel_on_loop(), loop)
+        return int(fut.result(timeout=timeout + 5.0))
 
     def submit(
         self,

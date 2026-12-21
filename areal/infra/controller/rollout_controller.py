@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import shutil
 import threading
+import time
 import traceback
+import uuid
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -36,9 +38,10 @@ from areal.api.cli_args import (
     SchedulingSpec,
     SchedulingStrategy,
 )
+from areal.infra.rpc.rtensor import RTensor
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.utils.concurrent import run_async_task
-from areal.utils import logging, perf_tracer
+from areal.utils import logging, perf_tracer, stats_tracker
 from areal.utils.data import cycle_dataloader
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.network import find_free_ports, format_hostport, gethostip
@@ -119,6 +122,10 @@ class RolloutController:
         # Task completion futures
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
+
+        # RollPacker monotonic scope namespace
+        self._rollpacker_run_id = uuid.uuid4().hex[:8]
+        self._rollpacker_scope_seq = 0
 
         # Proxy worker management (for AgentWorkflow support)
         self.proxy_workers: list[Worker] = []
@@ -1004,6 +1011,324 @@ class RolloutController:
         # Return list of trajectories
         trajectories = [r.trajectory if r is not None else None for r in results]
         return [t for t in trajectories if t is not None]
+
+    @trace_perf("rollout_controller.rollout_packed_round", category="scheduler")
+    def rollout_packed_round(
+        self,
+        prompts: list[Any],
+        workflow: WorkflowLike,
+        workflow_kwargs: dict[str, Any] | None = None,
+        *,
+        group_size: int,
+        extra_samples: int,
+        expected_version: int,
+        target: int,
+        cleanup_timeout: float = 30.0,
+        should_accept_fn: str | None = None,
+    ) -> tuple[list[dict[str, Any]], set[int]]:
+        """Execute one synchronous RollPacker round across rollout workers.
+
+        Submits ``len(prompts)`` prompt groups (each racing ``group_size + extra_samples``
+        samples on its worker), admits the first ``target`` valid groups in input
+        ordinal order, and fences/cancels/quiesces all losers before returning.
+        """
+        from areal.rollpacker.selection import FirstN
+
+        if self.config.max_head_offpolicyness != 0:
+            raise ValueError(
+                "RollPacker requires rollout.max_head_offpolicyness == 0 "
+                f"(got {self.config.max_head_offpolicyness})"
+            )
+        if not prompts or target <= 0 or target > len(prompts):
+            raise ValueError(
+                f"Invalid RollPacker round: len(prompts)={len(prompts)}, target={target}"
+            )
+        current_version = self.get_version()
+        if current_version != expected_version:
+            raise RuntimeError(
+                f"RollPacker version mismatch: expected {expected_version}, got {current_version}"
+            )
+        stats = self.staleness_manager.get_stats()
+        if stats.running != 0 or stats.enqueued != 0:
+            raise RuntimeError(
+                f"RollPacker requires an idle rollout controller at round start: {self._rollout_stats()}"
+            )
+
+        workflow_str = self._resolve_workflow_str(workflow)
+        should_accept_fn = self._resolve_should_accept_fn(should_accept_fn)
+        resolved_kwargs = workflow_kwargs or {}
+
+        self._rollpacker_scope_seq += 1
+        scope = (
+            f"{self._rollpacker_run_id}:{self._worker_role}:{self._rollpacker_scope_seq}"
+        )
+        speculative = len(prompts) > target or extra_samples > 0
+        rollpacker_kwargs = {
+            "extra_samples": int(extra_samples),
+            "expected_version": int(expected_version),
+            "cleanup_timeout": float(cleanup_timeout),
+            "scope": scope,
+        }
+
+        async def _delete_rtensors(objs: list[Any]) -> None:
+            shards_by_node = RTensor.collect_shards(objs)
+            if not shards_by_node:
+                return
+            await asyncio.gather(
+                *[
+                    RTensor.clear_node(node_addr, shard_ids)
+                    for node_addr, shard_ids in shards_by_node.items()
+                ],
+                return_exceptions=True,
+            )
+
+        async def _run_round() -> tuple[list[dict[str, Any]], set[int]]:
+            loop = asyncio.get_running_loop()
+            capacity_set = False
+            task_to_meta: dict[int, tuple[int, int]] = {}
+            submitted_task_ids: set[int] = set()
+            fetched_task_ids: set[int] = set()
+            fetched_trajs: dict[int, dict[str, Any]] = {}
+            waiter_tasks: dict[int, asyncio.Task] = {}
+            selection = FirstN[dict[str, Any]](target)
+            selection_full = asyncio.Event()
+            winner_ordinals: set[int] = set()
+            succeeded = False
+            round_error: BaseException | None = None
+
+            try:
+                self.staleness_manager.set_temporary_capacity(len(prompts))
+                await self._collective_rpc_async(
+                    "set_temporary_capacity", capacity=len(prompts)
+                )
+                capacity_set = True
+
+                # Phase 1: deterministically assign workers and submit all prompts
+                # before racing completions so cancel_tasks never races with submit.
+                assignments: list[tuple[Any, Worker, int, int, asyncio.Future]] = []
+                for prompt in prompts:
+                    worker, rank = self._choose_worker()
+                    task_id = self._task_id_generator.next()
+                    fut = loop.create_future()
+                    with self._futures_lock:
+                        self._pending_futures[task_id] = fut
+                    task_to_meta[task_id] = (prompt.ordinal, rank)
+                    assignments.append((prompt, worker, rank, task_id, fut))
+
+                async def _submit_one(
+                    prompt: Any, worker: Worker, rank: int, task_id: int
+                ) -> None:
+                    engine_task_id = await self.scheduler.async_call_engine(
+                        worker.id,
+                        "submit",
+                        engine_name=self._engine_name(rank),
+                        data=prompt.data,
+                        workflow=workflow_str,
+                        workflow_kwargs=resolved_kwargs,
+                        should_accept_fn=should_accept_fn,
+                        http_timeout=self.config.request_timeout,
+                        is_eval=False,
+                        group_size=group_size,
+                        task_id=task_id,
+                        callback_addr=f"http://{self.callback_addr}/callback/rollout_complete",
+                        proxy_addr=None,
+                        rollpacker_kwargs=rollpacker_kwargs,
+                    )
+                    assert engine_task_id == task_id, (task_id, engine_task_id)
+                    submitted_task_ids.add(task_id)
+
+                await asyncio.gather(
+                    *[
+                        _submit_one(prompt, worker, rank, task_id)
+                        for prompt, worker, rank, task_id, _ in assignments
+                    ]
+                )
+
+                # Phase 2: await callbacks and fetch only until target winners are admitted.
+                async def _await_and_fetch(
+                    prompt: Any,
+                    worker: Worker,
+                    rank: int,
+                    task_id: int,
+                    fut: asyncio.Future,
+                ) -> tuple[int, int, dict[str, Any] | None]:
+                    try:
+                        await asyncio.wait_for(fut, timeout=self.config.request_timeout)
+                        if selection_full.is_set():
+                            return prompt.ordinal, task_id, None
+                        traj = await self.scheduler.async_call_engine(
+                            worker.id,
+                            "wait_for_task",
+                            engine_name=self._engine_name(rank),
+                            task_id=task_id,
+                            timeout=0.1,
+                            raise_timeout=False,
+                            http_timeout=self.config.request_timeout,
+                        )
+                        fetched_task_ids.add(task_id)
+                        if traj is not None:
+                            fetched_trajs[prompt.ordinal] = traj
+                        return prompt.ordinal, task_id, traj
+                    except asyncio.CancelledError:
+                        with self._futures_lock:
+                            self._pending_futures.pop(task_id, None)
+                        raise
+                    except Exception as exc:
+                        with self._futures_lock:
+                            self._pending_futures.pop(task_id, None)
+                        logger.warning(
+                            "RollPacker prompt ordinal=%s task_id=%s failed: %s",
+                            prompt.ordinal,
+                            task_id,
+                            exc,
+                        )
+                        return prompt.ordinal, task_id, None
+
+                for prompt, worker, rank, task_id, fut in assignments:
+                    waiter_tasks[task_id] = asyncio.create_task(
+                        _await_and_fetch(prompt, worker, rank, task_id, fut)
+                    )
+
+                pending: set[asyncio.Task] = set(waiter_tasks.values())
+                admitted = 0
+                while pending and admitted < target:
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in done:
+                        ordinal, _tid, traj = task.result()
+                        if selection.observe(ordinal, traj):
+                            admitted += 1
+                            if admitted == target:
+                                selection_full.set()
+
+                selected_map = selection.selected(require_full=True)
+                winner_ordinals = set(selected_map.keys())
+                ordered_trajs = list(selected_map.values())
+                succeeded = True
+                return ordered_trajs, winner_ordinals
+            except BaseException as exc:
+                round_error = exc
+                raise
+            finally:
+                cleanup_start = time.perf_counter()
+                cleanup_err: BaseException | None = None
+                n_cancelled = 0
+                try:
+                    # 1. Fence scope on all inference servers first.
+                    if submitted_task_ids:
+                        try:
+                            await self._collective_rpc_async(
+                                "rollpacker_control",
+                                action="close",
+                                scope=scope,
+                                timeout=cleanup_timeout,
+                                http_timeout=max(10.0, cleanup_timeout + 5.0),
+                            )
+                        except Exception as exc:
+                            cleanup_err = exc
+
+                    # 2. Cancel unfinished controller waiter tasks and clear futures.
+                    unfinished_tids = [
+                        tid for tid, t in waiter_tasks.items() if not t.done()
+                    ]
+                    n_cancelled = len(unfinished_tids)
+                    for tid in unfinished_tids:
+                        waiter_tasks[tid].cancel()
+                    for tid in task_to_meta:
+                        with self._futures_lock:
+                            self._pending_futures.pop(tid, None)
+                    if unfinished_tids:
+                        await asyncio.gather(
+                            *[waiter_tasks[tid] for tid in unfinished_tids],
+                            return_exceptions=True,
+                        )
+
+                    # 3. Cancel any submitted task that was not fetched (running losers
+                    #    and late-completed losers sitting in worker _pending_results).
+                    losers_by_worker: dict[int, list[int]] = defaultdict(list)
+                    for tid in submitted_task_ids:
+                        if tid not in fetched_task_ids:
+                            _, rank = task_to_meta[tid]
+                            losers_by_worker[rank].append(tid)
+                    if losers_by_worker:
+                        try:
+                            await asyncio.gather(
+                                *[
+                                    self.scheduler.async_call_engine(
+                                        worker_id=self.workers[rank].id,
+                                        method="cancel_tasks",
+                                        engine_name=self._engine_name(rank),
+                                        task_ids=tids,
+                                        timeout=cleanup_timeout,
+                                        http_timeout=max(10.0, cleanup_timeout + 10.0),
+                                    )
+                                    for rank, tids in losers_by_worker.items()
+                                ]
+                            )
+                        except Exception as exc:
+                            if cleanup_err is None:
+                                cleanup_err = exc
+
+                    # 4. Abort any residual backend requests and confirm full quiesce.
+                    if submitted_task_ids:
+                        ctrl_action = (
+                            "cancel"
+                            if (bool(losers_by_worker) or not succeeded)
+                            else "finish"
+                        )
+                        try:
+                            await self._collective_rpc_async(
+                                "rollpacker_control",
+                                action=ctrl_action,
+                                scope=scope,
+                                timeout=cleanup_timeout,
+                                http_timeout=max(10.0, cleanup_timeout + 10.0),
+                            )
+                        except Exception as exc:
+                            if cleanup_err is None:
+                                cleanup_err = exc
+
+                    # 5. Free RTensors for discarded losers (or all trajectories on error).
+                    if succeeded and cleanup_err is None:
+                        discard_trajs = [
+                            traj
+                            for ord_, traj in fetched_trajs.items()
+                            if ord_ not in winner_ordinals
+                        ]
+                    else:
+                        discard_trajs = list(fetched_trajs.values())
+                    if discard_trajs:
+                        await _delete_rtensors(discard_trajs)
+                finally:
+                    if capacity_set:
+                        try:
+                            await self._collective_rpc_async(
+                                "set_temporary_capacity", capacity=None
+                            )
+                        except Exception as exc:
+                            if cleanup_err is None:
+                                cleanup_err = exc
+                        self.staleness_manager.set_temporary_capacity(None)
+
+                    if succeeded and cleanup_err is None:
+                        with self.staleness_manager.lock:
+                            self.staleness_manager.rollout_stat.accepted += target
+
+                cleanup_s = time.perf_counter() - cleanup_start
+                stats_tracker.get("rollout").scalar(
+                    rollpacker_speculative=int(speculative),
+                    rollpacker_submitted=len(prompts),
+                    rollpacker_cancelled=n_cancelled,
+                    rollpacker_deferred=(len(prompts) - target) if succeeded else 0,
+                    rollpacker_cleanup_s=cleanup_s,
+                )
+                if cleanup_err is not None and round_error is None:
+                    raise RuntimeError(
+                        f"RollPacker round cleanup failed for scope {scope}: {cleanup_err}"
+                    ) from cleanup_err
+
+        return run_async_task(_run_round)
 
     def compute_logp(self, data: list[dict[str, Any]]) -> list[Any]:
         """Compute token log-probabilities for trajectories via remote workers."""

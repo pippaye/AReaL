@@ -472,6 +472,22 @@ class PPOTrainer:
         # Set up statistics logging (wandb, tensoboard, etc.)
         self.stats_logger = StatsLogger(config, ft_spec)
 
+        # Optional RollPacker prompt stream (opt-in via rollpacker.enable)
+        self._rollpacker_stream = None
+        if config.rollpacker.enable:
+            from areal.rollpacker import PromptStream
+
+            planned_steps = config.total_train_epochs * len(self.train_dataloader)
+            if config.total_train_steps is not None:
+                planned_steps = min(planned_steps, config.total_train_steps)
+            self._rollpacker_stream = PromptStream(
+                self.train_dataloader,
+                max_steps=planned_steps,
+                extra_prompts=config.rollpacker.extra_prompts,
+                group_size=config.gconfig.n_samples,
+                extra_samples=config.rollpacker.extra_samples,
+            )
+
         # Set up checkpointing for recover
         self.recover_info = self.recover_handler.load(
             self.actor,
@@ -481,7 +497,16 @@ class PPOTrainer:
             self.train_dataloader,
             inference_engine=self.rollout,
             weight_update_meta=self.weight_update_meta,
+            rollpacker_stream=self._rollpacker_stream,
         )
+
+        if self._rollpacker_stream is not None and self.recover_info is not None:
+            expected_step = self.recover_info.last_step_info.next().global_step
+            if self._rollpacker_stream.completed_steps != expected_step:
+                raise RuntimeError(
+                    "RollPacker recovered prompt cursor does not match trainer step: "
+                    f"stream={self._rollpacker_stream.completed_steps}, trainer={expected_step}"
+                )
 
         # After recovery, sync the staleness manager so its capacity formula
         # stays bounded despite the version jumping from 0 to recovery_version.
@@ -766,6 +791,33 @@ class PPOTrainer:
         ) or self._requires_proxy_workflow(eval_workflow, eval_workflow_kwargs):
             self._ensure_proxy_started()
 
+        if self._rollpacker_stream is not None:
+            if self._requires_proxy_workflow(workflow, workflow_kwargs):
+                raise ValueError(
+                    "RollPacker only supports native RolloutWorkflow implementations "
+                    "(proxy AgentWorkflow is not supported)."
+                )
+            planned_steps = (
+                min(max_steps, config.total_train_steps)
+                if config.total_train_steps is not None
+                else max_steps
+            )
+            if self._rollpacker_stream.max_steps != planned_steps:
+                if self.recover_info is not None:
+                    raise ValueError(
+                        "Cannot change total_epochs / total_train_steps when recovering "
+                        f"a RollPacker run ({self._rollpacker_stream.max_steps} != {planned_steps})."
+                    )
+                from areal.rollpacker import PromptStream
+
+                self._rollpacker_stream = PromptStream(
+                    self.train_dataloader,
+                    max_steps=planned_steps,
+                    extra_prompts=config.rollpacker.extra_prompts,
+                    group_size=config.gconfig.n_samples,
+                    extra_samples=config.rollpacker.extra_samples,
+                )
+
         for global_step in range(start_step, max_steps):
             if (
                 config.total_train_steps is not None
@@ -775,6 +827,7 @@ class PPOTrainer:
             epoch = global_step // steps_per_epoch
             step = global_step % steps_per_epoch
 
+            rollpacker_winners: set[int] | None = None
             with (
                 stats_tracker.record_timing("rollout"),
                 perf_tracer.trace_scope(
@@ -786,141 +839,180 @@ class PPOTrainer:
                     },
                 ),
             ):
-                rollout_batch = self.actor.prepare_batch(
-                    self.train_dataloader,
-                    workflow=workflow,
-                    workflow_kwargs=workflow_kwargs,
-                    should_accept_fn=dynamic_filter_fn,
-                    group_size=config.gconfig.n_samples,
-                    dynamic_bs=self.config.dynamic_bs,
-                )
-            if self._should_offload_rollout:
-                self._offload_rollout()
+                if self._rollpacker_stream is not None:
+                    rollpacker_round = self._rollpacker_stream.reserve()
+                    rollout_batch, rollpacker_winners = (
+                        self.rollout.rollout_packed_round(
+                            rollpacker_round.prompts,
+                            workflow=workflow,
+                            workflow_kwargs=workflow_kwargs,
+                            group_size=config.gconfig.n_samples,
+                            extra_samples=config.rollpacker.extra_samples,
+                            expected_version=self.rollout.get_version(),
+                            target=self._rollpacker_stream.batch_size,
+                            cleanup_timeout=config.rollpacker.cleanup_timeout,
+                            should_accept_fn=dynamic_filter_fn,
+                        )
+                    )
+                else:
+                    rollout_batch = self.actor.prepare_batch(
+                        self.train_dataloader,
+                        workflow=workflow,
+                        workflow_kwargs=workflow_kwargs,
+                        should_accept_fn=dynamic_filter_fn,
+                        group_size=config.gconfig.n_samples,
+                        dynamic_bs=self.config.dynamic_bs,
+                    )
 
-            if self.critic is not None:
-                if self._should_offload_critic:
-                    self._onload_model(self.critic, role="critic")
+            adv_batch = None
+            try:
+                if self._should_offload_rollout:
+                    self._offload_rollout()
+
+                if self.critic is not None:
+                    if self._should_offload_critic:
+                        self._onload_model(self.critic, role="critic")
+                    with (
+                        stats_tracker.record_timing("critic_values"),
+                        perf_tracer.trace_scope(
+                            "train.compute_values",
+                            category=Category.COMPUTE,
+                            args={"global_step": global_step},
+                        ),
+                    ):
+                        values = self.critic.compute_values(rollout_batch)
+                        for traj, v in zip(rollout_batch, values):
+                            traj["values"] = v
+                        self.critic.get_device_stats().log("critic values")
+                    # Critic stays onloaded — offloaded after ppo_update below
+
+                if self.ref is not None:
+                    if self._should_offload_ref:
+                        self._onload_model(self.ref, role="ref")
+                    with (
+                        stats_tracker.record_timing("ref_logp"),
+                        perf_tracer.trace_scope(
+                            "train.ref_logp",
+                            category=Category.COMPUTE,
+                            args={"global_step": global_step},
+                        ),
+                    ):
+                        ref_logps = self.ref.compute_logp(rollout_batch)
+                        for traj, logp in zip(rollout_batch, ref_logps):
+                            traj["ref_logp"] = logp
+                        self.ref.get_device_stats().log("ref logp")
+                    if self._should_offload_ref:
+                        self._offload_model(self.ref, role="ref")
+
+                if len(self.teachers) > 0:
+                    if self._should_offload_teacher:
+                        self._onload_teachers()
+                    with (
+                        stats_tracker.record_timing("teacher_logp"),
+                        perf_tracer.trace_scope(
+                            "train.teacher_logp",
+                            category=Category.COMPUTE,
+                            args={"global_step": global_step},
+                        ),
+                    ):
+                        self._assign_teacher_logps(rollout_batch)
+                    if self._should_offload_teacher:
+                        self._offload_teachers()
+
+                if self._should_offload_actor:
+                    self._onload_model(self.actor, role="actor")
+                if config.actor.should_compute_prox_logp():
+                    with (
+                        stats_tracker.record_timing("recompute_logp"),
+                        perf_tracer.trace_scope(
+                            "train.recompute_logp",
+                            category=Category.COMPUTE,
+                            args={"global_step": global_step},
+                        ),
+                    ):
+                        prox_logps = self.actor.compute_logp(rollout_batch)
+                        for traj, logp in zip(rollout_batch, prox_logps):
+                            traj["prox_logp"] = logp
+                        self.actor.get_device_stats().log("recompute logp")
+
                 with (
-                    stats_tracker.record_timing("critic_values"),
+                    stats_tracker.record_timing("compute_advantage"),
                     perf_tracer.trace_scope(
-                        "train.compute_values",
+                        "train.compute_advantage",
                         category=Category.COMPUTE,
                         args={"global_step": global_step},
                     ),
                 ):
-                    values = self.critic.compute_values(rollout_batch)
-                    for traj, v in zip(rollout_batch, values):
-                        traj["values"] = v
-                    self.critic.get_device_stats().log("critic values")
-                # Critic stays onloaded — offloaded after ppo_update below
+                    adv_batch = self.actor.compute_advantages(rollout_batch)
+                    self.actor.get_device_stats().log("compute advantages")
 
-            if self.ref is not None:
-                if self._should_offload_ref:
-                    self._onload_model(self.ref, role="ref")
+                # Wait for async checkpoint staging to complete before modifying parameters
+                self.saver.maybe_wait_for_staging()
+
+                if (
+                    config.memory_profiler is not None
+                    and global_step in config.memory_profiler.profile_steps
+                ):
+                    self.actor.start_memory_profile(config.memory_profiler.max_entries)
+
                 with (
-                    stats_tracker.record_timing("ref_logp"),
+                    stats_tracker.record_timing("train_step"),
                     perf_tracer.trace_scope(
-                        "train.ref_logp",
+                        "train.ppo_update",
                         category=Category.COMPUTE,
                         args={"global_step": global_step},
                     ),
                 ):
-                    ref_logps = self.ref.compute_logp(rollout_batch)
-                    for traj, logp in zip(rollout_batch, ref_logps):
-                        traj["ref_logp"] = logp
-                    self.ref.get_device_stats().log("ref logp")
-                if self._should_offload_ref:
-                    self._offload_model(self.ref, role="ref")
+                    self.actor.ppo_update(adv_batch)
+                    self.actor.step_lr_scheduler()
+                    self.actor.get_device_stats().log("ppo update")
 
-            if len(self.teachers) > 0:
-                if self._should_offload_teacher:
-                    self._onload_teachers()
-                with (
-                    stats_tracker.record_timing("teacher_logp"),
-                    perf_tracer.trace_scope(
-                        "train.teacher_logp",
-                        category=Category.COMPUTE,
-                        args={"global_step": global_step},
-                    ),
+                if (
+                    config.memory_profiler is not None
+                    and global_step in config.memory_profiler.profile_steps
                 ):
-                    self._assign_teacher_logps(rollout_batch)
-                if self._should_offload_teacher:
-                    self._offload_teachers()
+                    log_dir = StatsLogger.get_log_path(config.stats_logger)
+                    snapshot_dir = os.path.join(
+                        log_dir, "memory_snapshots", f"step_{global_step}"
+                    )
+                    os.makedirs(snapshot_dir, exist_ok=True)
+                    self.actor.stop_memory_profile(snapshot_dir)
+                    logger.info(f"Memory snapshots saved to {snapshot_dir}")
 
-            if self._should_offload_actor:
-                self._onload_model(self.actor, role="actor")
-            if config.actor.should_compute_prox_logp():
-                with (
-                    stats_tracker.record_timing("recompute_logp"),
-                    perf_tracer.trace_scope(
-                        "train.recompute_logp",
-                        category=Category.COMPUTE,
-                        args={"global_step": global_step},
-                    ),
-                ):
-                    prox_logps = self.actor.compute_logp(rollout_batch)
-                    for traj, logp in zip(rollout_batch, prox_logps):
-                        traj["prox_logp"] = logp
-                    self.actor.get_device_stats().log("recompute logp")
+                if self.critic is not None:
+                    with (
+                        stats_tracker.record_timing("critic_train_step"),
+                        perf_tracer.trace_scope(
+                            "train.critic_ppo_update",
+                            category=Category.COMPUTE,
+                            args={"global_step": global_step},
+                        ),
+                    ):
+                        self.critic.ppo_update(adv_batch)
+                        self.critic.step_lr_scheduler()
+                        self.critic.get_device_stats().log("ppo critic update")
+                    if self._should_offload_critic:
+                        self._offload_model(self.critic, role="critic")
+            except BaseException:
+                if self._rollpacker_stream is not None and is_single_controller():
+                    try:
+                        batches = [b for b in (rollout_batch, adv_batch) if b is not None]
+                        if batches:
+                            self.actor.clear_batches(*batches)
+                            if self.critic is not None:
+                                self.critic.clear_batches(*batches)
+                            if self.ref is not None:
+                                self.ref.clear_batches(rollout_batch)
+                    except Exception:
+                        logger.warning(
+                            "Failed to clear batches during RollPacker error cleanup",
+                            exc_info=True,
+                        )
+                raise
 
-            with (
-                stats_tracker.record_timing("compute_advantage"),
-                perf_tracer.trace_scope(
-                    "train.compute_advantage",
-                    category=Category.COMPUTE,
-                    args={"global_step": global_step},
-                ),
-            ):
-                adv_batch = self.actor.compute_advantages(rollout_batch)
-                self.actor.get_device_stats().log("compute advantages")
-
-            # Wait for async checkpoint staging to complete before modifying parameters
-            self.saver.maybe_wait_for_staging()
-
-            if (
-                config.memory_profiler is not None
-                and global_step in config.memory_profiler.profile_steps
-            ):
-                self.actor.start_memory_profile(config.memory_profiler.max_entries)
-
-            with (
-                stats_tracker.record_timing("train_step"),
-                perf_tracer.trace_scope(
-                    "train.ppo_update",
-                    category=Category.COMPUTE,
-                    args={"global_step": global_step},
-                ),
-            ):
-                self.actor.ppo_update(adv_batch)
-                self.actor.step_lr_scheduler()
-                self.actor.get_device_stats().log("ppo update")
-
-            if (
-                config.memory_profiler is not None
-                and global_step in config.memory_profiler.profile_steps
-            ):
-                log_dir = StatsLogger.get_log_path(config.stats_logger)
-                snapshot_dir = os.path.join(
-                    log_dir, "memory_snapshots", f"step_{global_step}"
-                )
-                os.makedirs(snapshot_dir, exist_ok=True)
-                self.actor.stop_memory_profile(snapshot_dir)
-                logger.info(f"Memory snapshots saved to {snapshot_dir}")
-
-            if self.critic is not None:
-                with (
-                    stats_tracker.record_timing("critic_train_step"),
-                    perf_tracer.trace_scope(
-                        "train.critic_ppo_update",
-                        category=Category.COMPUTE,
-                        args={"global_step": global_step},
-                    ),
-                ):
-                    self.critic.ppo_update(adv_batch)
-                    self.critic.step_lr_scheduler()
-                    self.critic.get_device_stats().log("ppo critic update")
-                if self._should_offload_critic:
-                    self._offload_model(self.critic, role="critic")
+            if self._rollpacker_stream is not None:
+                assert rollpacker_winners is not None
+                self._rollpacker_stream.commit(rollpacker_winners)
 
             with (
                 stats_tracker.record_timing("save"),
@@ -1393,6 +1485,7 @@ class PPOTrainer:
             self.train_dataloader,
             tokenizer=self.tokenizer,
             processor=self.processor,
+            rollpacker_stream=self._rollpacker_stream,
         )
 
         if not is_single_controller():
@@ -1512,6 +1605,45 @@ class PPOTrainer:
                 f"actor._version ('{actor_version}') and rollout._version "
                 f"('{rollout_version}') must match. Both must be 'v1' or both 'v2'."
             )
+
+        if self.config.rollpacker.enable:
+            if not is_single_controller():
+                raise ValueError("RollPacker requires single-controller mode.")
+            if rollout_backend != "vllm":
+                raise ValueError(
+                    "RollPacker currently requires vLLM rollout backend "
+                    f"(got {rollout_backend!r})."
+                )
+            if rollout_version != "v1":
+                raise ValueError(
+                    f"RollPacker requires rollout._version='v1' (got {rollout_version!r})."
+                )
+            if self.config.rollout.max_head_offpolicyness != 0:
+                raise ValueError(
+                    "RollPacker requires synchronous rollout (rollout.max_head_offpolicyness=0)."
+                )
+            if self.config.gconfig.n_samples < 2:
+                raise ValueError(
+                    f"RollPacker requires gconfig.n_samples >= 2 (got {self.config.gconfig.n_samples})."
+                )
+            if not self.config.train_dataset.drop_last:
+                raise ValueError(
+                    "RollPacker requires full batches (train_dataset.drop_last=true)."
+                )
+            if self.config.dynamic_bs:
+                raise ValueError("RollPacker does not support dynamic_bs=true.")
+            agent_cfg = self.config.rollout.agent
+            if agent_cfg is not None and agent_cfg.mode == "online":
+                raise ValueError("RollPacker does not support online RL mode.")
+            if (
+                self.config.rollpacker.extra_prompts < 0
+                or self.config.rollpacker.extra_samples < 0
+            ):
+                raise ValueError(
+                    "rollpacker.extra_prompts and rollpacker.extra_samples must be >= 0."
+                )
+            if self.config.rollpacker.cleanup_timeout <= 0:
+                raise ValueError("rollpacker.cleanup_timeout must be positive.")
 
     def _requires_proxy_workflow(
         self,

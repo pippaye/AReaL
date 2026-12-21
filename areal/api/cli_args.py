@@ -3366,6 +3366,50 @@ class DistillationConfig:
 
 
 @dataclass
+class RollPackerConfig:
+    """Configuration for RollPacker tail-batching speculative rollout scheduling."""
+
+    enable: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable RollPacker short/long rounds with two-level speculative racing."
+        },
+    )
+    extra_prompts: int = field(
+        default=0,
+        metadata={
+            "help": "Extra candidate prompts submitted in short (speculative) rounds."
+        },
+    )
+    extra_samples: int = field(
+        default=0,
+        metadata={
+            "help": "Extra candidate samples per prompt in short (speculative) rounds."
+        },
+    )
+    cleanup_timeout: float = field(
+        default=30.0,
+        metadata={
+            "help": "Maximum seconds to wait for loser cancellation and engine quiesce."
+        },
+    )
+
+    def __post_init__(self):
+        if type(self.extra_prompts) is not int or self.extra_prompts < 0:
+            raise ValueError(
+                f"rollpacker.extra_prompts must be a nonnegative integer, got {self.extra_prompts}"
+            )
+        if type(self.extra_samples) is not int or self.extra_samples < 0:
+            raise ValueError(
+                f"rollpacker.extra_samples must be a nonnegative integer, got {self.extra_samples}"
+            )
+        if self.cleanup_timeout <= 0:
+            raise ValueError(
+                f"rollpacker.cleanup_timeout must be > 0, got {self.cleanup_timeout}"
+            )
+
+
+@dataclass
 class PPOConfig(BaseExperimentConfig):
     """Configuration for Proximal Policy Optimization (PPO) reinforcement learning experiments."""
 
@@ -3400,6 +3444,10 @@ class PPOConfig(BaseExperimentConfig):
             "stops when (accepted + rejected) >= batch_size, returning only accepted results. "
             "This results in variable-sized batches of valid data."
         },
+    )
+    rollpacker: RollPackerConfig = field(
+        default_factory=RollPackerConfig,
+        metadata={"help": "RollPacker tail-batching scheduler configuration."},
     )
 
     def __post_init__(self):

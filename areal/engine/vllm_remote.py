@@ -89,7 +89,15 @@ class VLLMBackend:
                 )
             payload["model"] = get_versioned_lora_name(lora_name, version)
 
-        headers = {"X-Request-Id": str(req.rid)} if req.rid else None
+        headers: dict[str, str] = {}
+        if req.rid:
+            headers["X-Request-Id"] = str(req.rid)
+        from areal.rollpacker.cancellation import SCOPE_HEADER, rollpacker_scope
+
+        scope = rollpacker_scope.get()
+        if scope is not None:
+            headers[SCOPE_HEADER] = scope
+        req_headers = headers or None
         if req.vision_msg_vllm:
             images = iter(req.image_data)
             parsed_input = req.vision_msg_vllm[0]
@@ -110,12 +118,12 @@ class VLLMBackend:
             payload["messages"] = parsed_input.copy()
             payload["logprobs"] = True
             return HttpRequest(
-                endpoint="/v1/chat/completions", payload=payload, headers=headers
+                endpoint="/v1/chat/completions", payload=payload, headers=req_headers
             )
         else:
             payload["prompt"] = req.input_ids.copy()
             return HttpRequest(
-                endpoint="/v1/completions", payload=payload, headers=headers
+                endpoint="/v1/completions", payload=payload, headers=req_headers
             )
 
     def build_abort_request(self, request_id: str) -> HttpRequest:
@@ -125,6 +133,16 @@ class VLLMBackend:
             payload={},
             method="POST",
             best_effort=True,
+        )
+
+    def build_rollpacker_control_request(
+        self, action: str, scope: str, timeout: float
+    ) -> HttpRequest:
+        """Build a RollPacker scope control request (close/cancel/finish)."""
+        return HttpRequest(
+            endpoint=f"/areal_rollpacker/{action}",
+            payload={"scope": scope, "timeout": timeout},
+            method="POST",
         )
 
     def parse_generation_response(
@@ -552,6 +570,7 @@ class RemotevLLMEngine(InferenceEngine):
         callback_addr: str | None = None,
         is_eval: bool = False,
         proxy_addr: str | None = None,
+        rollpacker_kwargs: dict[str, Any] | None = None,
     ) -> int:
         """Submit a request to the inference engine."""
         return self._engine.submit(
@@ -564,7 +583,19 @@ class RemotevLLMEngine(InferenceEngine):
             callback_addr=callback_addr,
             is_eval=is_eval,
             proxy_addr=proxy_addr,
+            rollpacker_kwargs=rollpacker_kwargs,
         )
+
+    def cancel_tasks(self, task_ids: list[int] | set[int], timeout: float = 30.0) -> None:
+        self._engine.cancel_tasks(task_ids, timeout=timeout)
+
+    def set_temporary_capacity(self, capacity: int | None) -> None:
+        self._engine.set_temporary_capacity(capacity)
+
+    def rollpacker_control(
+        self, action: str, scope: str, timeout: float = 30.0
+    ) -> list[Any]:
+        return self._engine.rollpacker_control(action, scope, timeout=timeout)
 
     def wait(
         self, count: int, timeout: float | None = None, raise_timeout: bool = True
