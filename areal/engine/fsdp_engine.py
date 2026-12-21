@@ -1237,23 +1237,41 @@ class FSDPEngine(TrainEngine):
         self._native_offloaded_weight_indices.clear()
         self._native_offloaded_parts.discard("weights")
 
-    def _native_offload_parts(self, parts: set[str]) -> None:
+    def _native_offload_parts(
+        self,
+        parts: set[str],
+        *,
+        clear_memory: bool = True,
+        sync_barrier: bool = True,
+    ) -> None:
         """Offload a subset of ``{'optimizer', 'weights'}`` to host memory."""
         to_offload = parts - self._native_offloaded_parts
         if not to_offload:
             return
         tik = time.perf_counter()
+        current_platform.synchronize()
+        t_sync = time.perf_counter()
         if "optimizer" in to_offload:
             self._native_offload_optimizer_to_cpu()
         if "weights" in to_offload:
             self._native_offload_weights_to_cpu()
-        current_platform.clear_memory()
-        dist.barrier(group=self.cpu_group)
+        t_copy = time.perf_counter()
+        if clear_memory:
+            current_platform.clear_memory()
+        t_clear = time.perf_counter()
+        if sync_barrier:
+            dist.barrier(group=self.cpu_group)
+        t_end = time.perf_counter()
         if self.rank == 0:
             self.logger.info(
-                "Native CPU offload %s completed in %.2fs",
+                "Native CPU offload %s completed in %.2fs "
+                "(pre_sync=%.2fs, copy=%.2fs, clear=%.2fs, barrier=%.2fs)",
                 sorted(to_offload),
-                time.perf_counter() - tik,
+                t_end - tik,
+                t_sync - tik,
+                t_copy - t_sync,
+                t_clear - t_copy,
+                t_end - t_clear,
             )
 
     def _native_onload_parts(self, parts: set[str]) -> None:
@@ -2099,7 +2117,12 @@ class FSDPEngine(TrainEngine):
                     if param.grad is not None:
                         param.grad = None
             if self._use_native_cpu_offload():
-                self._native_offload_parts({"optimizer"})
+                self._native_offload_parts(
+                    {"optimizer"},
+                    clear_memory=False,
+                    sync_barrier=False,
+                )
+            t_optim = time.perf_counter()
 
             if self.config.use_lora:
                 named_params = [
@@ -2158,19 +2181,27 @@ class FSDPEngine(TrainEngine):
                         tensor = self._cast_to_compute_dtype(tensor)
                         writer.write(name, tensor)
                     del tensor
+                t_gather = time.perf_counter()
                 writer.finalize()
+                t_flush = time.perf_counter()
             except Exception:
                 writer.abort()
                 raise
 
             current_platform.synchronize()
             dist.barrier(group=self.cpu_group)
+            t_end = time.perf_counter()
             if self.rank == 0:
                 self.logger.info(
-                    "Colocated XCCL stage 0 wrote %d params to SHM (%s) in %.2fs",
+                    "Colocated XCCL stage 0 wrote %d params to SHM (%s) in %.2fs "
+                    "(optim_offload=%.2fs, gather=%.2fs, shm_flush=%.2fs, barrier=%.2fs)",
                     len(named_params),
                     sync_dir,
-                    time.perf_counter() - tik,
+                    t_end - tik,
+                    t_optim - tik,
+                    t_gather - t_optim,
+                    t_flush - t_gather,
+                    t_end - t_flush,
                 )
             return
 
