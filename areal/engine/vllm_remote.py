@@ -41,6 +41,17 @@ from areal.utils.offload import sanitize_tms_env_vars
 logger = logging.getLogger("vLLMEngine")
 
 
+def _disable_npu_expandable_segments(alloc_conf: str | None) -> str:
+    """Ensure ``expandable_segments:False`` is set for Ascend vLLM sleep mode."""
+    entries = [
+        item.strip()
+        for item in (alloc_conf or "").split(",")
+        if item.strip() and not item.strip().startswith("expandable_segments:")
+    ]
+    entries.append("expandable_segments:False")
+    return ",".join(entries)
+
+
 class VLLMBackend:
     """vLLM-specific backend implementation for remote inference."""
 
@@ -225,7 +236,26 @@ class VLLMBackend:
         param_specs: list[ParamSpec],
     ) -> WeightUpdateRequests:
         """Build vLLM distributed weight update requests."""
-        # vLLM uses two-step process: set metadata, then update
+        if meta.colocate_mode and not meta.use_lora:
+            if not meta.path:
+                raise ValueError(
+                    "meta.path (SHM sync directory) is required for colocated XCCL weight updates."
+                )
+            payload = {
+                "sync_dir": str(meta.path),
+                "group_name": meta.nccl_group_name,
+                "bucket_bytes": int(meta.weight_chunked_mem_mb) * 1024 * 1024,
+                "destroy_group": True,
+            }
+            return WeightUpdateRequests(
+                requests=[
+                    HttpRequest(
+                        endpoint="/areal_update_weights_colocate",
+                        payload=payload,
+                    )
+                ]
+            )
+
         # vLLM uses two-step process: set metadata, then update
         base_payload = {
             "names": [pspec.name for pspec in param_specs],
@@ -274,12 +304,17 @@ class VLLMBackend:
         """Build vLLM init weights group request."""
         assert meta.gen_allocation is not None
         gen_parallel = meta.gen_allocation.parallel
-        rank_offset = 1 + server_idx * gen_parallel.tp_size * gen_parallel.pp_size
+        if meta.colocate_mode:
+            rank_offset = server_idx * gen_parallel.tp_size * gen_parallel.pp_size
+            world_size = gen_parallel.world_size
+        else:
+            rank_offset = 1 + server_idx * gen_parallel.tp_size * gen_parallel.pp_size
+            world_size = gen_parallel.world_size + 1
         payload = {
             "master_address": format_host_for_url(meta.nccl_master_address),
             "master_port": str(meta.nccl_master_port),
             "rank_offset": rank_offset,
-            "world_size": gen_parallel.world_size + 1,
+            "world_size": world_size,
             "backend": meta.backend
             if meta.backend is not None
             else current_platform.communication_backend,
@@ -373,6 +408,12 @@ class VLLMBackend:
         """Launch vLLM server subprocess."""
         cmd = vLLMConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
+        if server_args.get("enable_sleep_mode"):
+            _env["VLLM_SERVER_DEV_MODE"] = "1"
+            if current_platform.device_type == "npu":
+                _env["PYTORCH_NPU_ALLOC_CONF"] = _disable_npu_expandable_segments(
+                    _env.get("PYTORCH_NPU_ALLOC_CONF")
+                )
 
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
         return subprocess.Popen(

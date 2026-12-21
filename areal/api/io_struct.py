@@ -234,8 +234,11 @@ class WeightUpdateMeta:
         new_meta = copy.copy(self)
         new_meta.version = version
         if self.path is not None:
-            base_dir = os.path.dirname(self.path)
-            new_meta.path = os.path.join(base_dir, f"weight_update_v{version}")
+            if self.type == "xccl" and self.colocate_mode:
+                new_meta.path = f"{self.path}_v{version}_{uuid.uuid4().hex[:8]}"
+            else:
+                base_dir = os.path.dirname(self.path)
+                new_meta.path = os.path.join(base_dir, f"weight_update_v{version}")
         return new_meta
 
     def with_colocate_stage(self, stage: int) -> "WeightUpdateMeta":
@@ -313,11 +316,15 @@ class WeightUpdateMeta:
         lora_name: str = "",
         lora_int_id: int = 1,
         base_model_name: str = "",
+        colocate_mode: bool = False,
+        path: str | None = None,
     ):
         return cls(
             type="xccl",
+            path=path,
             gen_allocation=gen_allocation,
             weight_chunked_mem_mb=weight_chunked_mem_mb,
+            colocate_mode=colocate_mode,
             use_lora=use_lora,
             lora_name=lora_name,
             lora_int_id=lora_int_id,

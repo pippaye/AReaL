@@ -74,6 +74,12 @@ def should_enable_tms_offload(config: "BaseExperimentConfig") -> bool:
         return False
 
     from areal.api.alloc_mode import ModelAllocation
+    from areal.infra.platforms import current_platform
+
+    # torch_memory_saver relies on CUDA LD_PRELOAD hooks; Ascend NPU engines
+    # use native host CPU offload/onload instead of TMS.
+    if current_platform.device_type == "npu":
+        return False
 
     actor_backend = ModelAllocation.from_str(config.actor.backend, name="actor").backend
     weight_update_mode = config.actor.weight_update_mode.lower()

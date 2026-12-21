@@ -615,7 +615,7 @@ def slurm_main(config, run_id: int = 0):
             logger.warning("No trainer commands")
         return trainer_cmds
 
-    if config.get("enable_offload", False):
+    if config.get("enable_offload", False) and current_platform.device_type != "npu":
         tms_env_vars = get_tms_env_vars()
     else:
         tms_env_vars = {}

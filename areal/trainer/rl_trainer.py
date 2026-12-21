@@ -414,6 +414,23 @@ class PPOTrainer:
                     **xccl_kwargs
                 )
             else:
+                if (
+                    self._is_actor_rollout_colocated(config)
+                    and self.rollout_alloc.backend == "vllm"
+                    and not config.actor.use_lora
+                ):
+                    from areal.utils.colocate_shm import resolve_colocate_shm_root
+
+                    xccl_kwargs.update(
+                        {
+                            "colocate_mode": True,
+                            "weight_chunked_mem_mb": 512,
+                            "path": os.path.join(
+                                resolve_colocate_shm_root(),
+                                f"areal_wu_{config.experiment_name}_{config.trial_name}",
+                            ),
+                        }
+                    )
                 self.weight_update_meta = WeightUpdateMeta.from_fsdp_xccl(**xccl_kwargs)
         elif self.config.actor.weight_update_mode == "awex":
             awex_cfg = getattr(config, "awex", None)
@@ -669,7 +686,23 @@ class PPOTrainer:
         ):
             rollout.offload()
 
-    def _onload_rollout(self, is_eval: bool = False) -> None:
+    def _onload_rollout_weights(self, is_eval: bool = False) -> None:
+        rollout = self.rollout if not is_eval else self.eval_rollout
+        if rollout is None:
+            return
+
+        with (
+            stats_tracker.record_timing("rollout_onload_weights"),
+            perf_tracer.trace_scope(
+                "train.rollout_onload_weights",
+                category=Category.IO,
+            ),
+        ):
+            rollout.onload(tags=["weights"])
+
+    def _onload_rollout(
+        self, is_eval: bool = False, tags: list[str] | None = None
+    ) -> None:
         cleanup_error: Exception | None = None
 
         rollout = self.rollout if not is_eval else self.eval_rollout
@@ -684,7 +717,7 @@ class PPOTrainer:
                     category=Category.IO,
                 ),
             ):
-                rollout.onload()
+                rollout.onload(tags=tags)
         except Exception as exc:  # noqa: BLE001
             cleanup_error = exc
 
@@ -967,9 +1000,15 @@ class PPOTrainer:
                 if versioned_meta.colocate_mode:
                     actor_stats = self.actor.export_stats()
                     self._offload_model(self.actor, role="actor")
-                    self._onload_rollout()
-                    stage_meta = versioned_meta.with_colocate_stage(1)
-                    self.actor.update_weights(stage_meta)
+                    if versioned_meta.type == "xccl":
+                        self._onload_rollout_weights()
+                        stage_meta = versioned_meta.with_colocate_stage(1)
+                        self.actor.update_weights(stage_meta)
+                        self._onload_rollout(tags=["kv_cache"])
+                    else:
+                        self._onload_rollout()
+                        stage_meta = versioned_meta.with_colocate_stage(1)
+                        self.actor.update_weights(stage_meta)
 
                 self.actor.set_version(new_version)
                 if self.critic is not None:
