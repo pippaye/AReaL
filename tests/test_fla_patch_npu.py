@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.machinery
 import os
 import sys
 import types
@@ -51,6 +52,8 @@ def _load_fla_patch_npu():
     def _stub_module(name: str, mod: Any) -> None:
         if name not in saved:
             saved[name] = sys.modules.get(name)
+        if mod is not None and getattr(mod, "__spec__", None) is None:
+            mod.__spec__ = importlib.machinery.ModuleSpec(name, None)
         sys.modules[name] = mod
 
     try:
@@ -91,6 +94,20 @@ def _load_fla_patch_npu():
         fu_pkg = types.ModuleType("areal.engine.fsdp_utils")
         fu_pkg.__path__ = [str(ROOT / "areal" / "engine" / "fsdp_utils")]
         _stub_module("areal.engine.fsdp_utils", fu_pkg)
+
+    try:
+        import colorlog  # noqa: F401
+    except ImportError:
+        import logging as _stdlib_logging
+
+        if "areal.utils" not in sys.modules:
+            utils_pkg = types.ModuleType("areal.utils")
+            utils_pkg.__path__ = [str(ROOT / "areal" / "utils")]
+            _stub_module("areal.utils", utils_pkg)
+        log_mod = types.ModuleType("areal.utils.logging")
+        log_mod.getLogger = _stdlib_logging.getLogger  # type: ignore[attr-defined]
+        _stub_module("areal.utils.logging", log_mod)
+        sys.modules["areal.utils"].logging = log_mod  # type: ignore[attr-defined]
 
     ulysses_mod = types.ModuleType("areal.models.fsdp.ulysses")
     ulysses_mod.gather_heads_scatter_seq = lambda x, **k: x  # type: ignore[attr-defined]
