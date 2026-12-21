@@ -25,44 +25,60 @@ def _load_math_jsonl_module():
 
         return math_jsonl_rl
     except ImportError:
-        areal_pkg = types.ModuleType("areal")
-        areal_pkg.__path__ = [str(ROOT / "areal")]
-        areal_pkg.PPOTrainer = object
-        sys.modules["areal"] = areal_pkg
-
-        api_pkg = types.ModuleType("areal.api")
-        cli_mod = types.ModuleType("areal.api.cli_args")
-        cli_mod.GRPOConfig = object
-        cli_mod.load_expr_config = lambda *a, **k: (None, None)
-        sys.modules["areal.api"] = api_pkg
-        sys.modules["areal.api.cli_args"] = cli_mod
-
-        utils_pkg = types.ModuleType("areal.utils")
-        utils_pkg.__path__ = [str(ROOT / "areal/utils")]
-        log_mod = types.ModuleType("areal.utils.logging")
-        log_mod.getLogger = logging.getLogger
-        hf_mod = types.ModuleType("areal.utils.hf_utils")
-
-        def _fake_apply_chat_template(tokenizer, messages, **_kwargs):
-            joined = " ".join(m["content"] for m in messages)
-            return tokenizer.encode(joined, add_special_tokens=False)
-
-        hf_mod.apply_chat_template = _fake_apply_chat_template
-        hf_mod.load_hf_tokenizer = lambda *a, **k: None
-        utils_pkg.logging = log_mod
-        utils_pkg.hf_utils = hf_mod
-        sys.modules["areal.utils"] = utils_pkg
-        sys.modules["areal.utils.logging"] = log_mod
-        sys.modules["areal.utils.hf_utils"] = hf_mod
-
-        spec = importlib.util.spec_from_file_location(
-            "examples.math.math_jsonl_rl", ROOT / "examples/math/math_jsonl_rl.py"
+        stub_names = (
+            "areal",
+            "areal.api",
+            "areal.api.cli_args",
+            "areal.utils",
+            "areal.utils.logging",
+            "areal.utils.hf_utils",
         )
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["examples.math.math_jsonl_rl"] = mod
-        spec.loader.exec_module(mod)
-        return mod
+        saved = {name: sys.modules.get(name) for name in stub_names}
+        try:
+            areal_pkg = types.ModuleType("areal")
+            areal_pkg.__path__ = [str(ROOT / "areal")]
+            areal_pkg.PPOTrainer = object
+            sys.modules["areal"] = areal_pkg
+
+            api_pkg = types.ModuleType("areal.api")
+            cli_mod = types.ModuleType("areal.api.cli_args")
+            cli_mod.GRPOConfig = object
+            cli_mod.load_expr_config = lambda *a, **k: (None, None)
+            sys.modules["areal.api"] = api_pkg
+            sys.modules["areal.api.cli_args"] = cli_mod
+
+            utils_pkg = types.ModuleType("areal.utils")
+            utils_pkg.__path__ = [str(ROOT / "areal/utils")]
+            log_mod = types.ModuleType("areal.utils.logging")
+            log_mod.getLogger = logging.getLogger
+            hf_mod = types.ModuleType("areal.utils.hf_utils")
+
+            def _fake_apply_chat_template(tokenizer, messages, **_kwargs):
+                joined = " ".join(m["content"] for m in messages)
+                return tokenizer.encode(joined, add_special_tokens=False)
+
+            hf_mod.apply_chat_template = _fake_apply_chat_template
+            hf_mod.load_hf_tokenizer = lambda *a, **k: None
+            utils_pkg.logging = log_mod
+            utils_pkg.hf_utils = hf_mod
+            sys.modules["areal.utils"] = utils_pkg
+            sys.modules["areal.utils.logging"] = log_mod
+            sys.modules["areal.utils.hf_utils"] = hf_mod
+
+            spec = importlib.util.spec_from_file_location(
+                "examples.math.math_jsonl_rl", ROOT / "examples/math/math_jsonl_rl.py"
+            )
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["examples.math.math_jsonl_rl"] = mod
+            spec.loader.exec_module(mod)
+            return mod
+        finally:
+            for name, orig in saved.items():
+                if orig is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = orig
 
 
 math_mod = _load_math_jsonl_module()

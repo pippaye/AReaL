@@ -113,6 +113,17 @@ class _FakeTensor:
         return float(self._values[0])
 
 
+def _make_tensor(values: Any):
+    """Return a real torch.Tensor when torch is installed, else _FakeTensor."""
+    try:
+        import torch
+
+        return torch.tensor(values)
+    except ImportError:
+        flat = values[0] if (isinstance(values, list) and values and isinstance(values[0], list)) else values
+        return _FakeTensor(flat)
+
+
 def _load_workflow_module():
     """Import areal.rollpacker.workflow even if torch is not installed locally."""
     existing = sys.modules.get("areal.rollpacker.workflow")
@@ -464,9 +475,9 @@ class TestPackedWorkflow(unittest.IsolatedAsyncioTestCase):
                 if idx < 2:
                     await asyncio.sleep(0.01 * (idx + 1))
                     return {
-                        "rewards": _FakeTensor([float(idx + 1)]),
-                        "loss_mask": _FakeTensor([0, 1]),
-                        "versions": _FakeTensor([-1, 0]),
+                        "rewards": _make_tensor([float(idx + 1)]),
+                        "loss_mask": _make_tensor([[0, 1]]),
+                        "versions": _make_tensor([[-1, 0]]),
                     }
                 try:
                     await asyncio.sleep(10.0)
@@ -501,8 +512,8 @@ class TestRollPackerConfigDefaults(unittest.TestCase):
 
             cfg = RollPackerConfig()
             self.assertFalse(cfg.enable)
-            self.assertEqual(cfg.extra_prompts, 2)
-            self.assertEqual(cfg.extra_samples, 2)
+            self.assertEqual(cfg.extra_prompts, 0)
+            self.assertEqual(cfg.extra_samples, 0)
             self.assertGreater(cfg.cleanup_timeout, 0)
         except ImportError:
             src = (ROOT / "areal/api/cli_args.py").read_text(encoding="utf-8")
