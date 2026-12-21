@@ -1000,6 +1000,7 @@ class RemoteInfEngine(InferenceEngine):
                 method=http_req.method,
                 max_retries=self.config.request_retries,
                 timeout=self.config.request_timeout,
+                headers=http_req.headers,
             )
 
             # Assert response is JSON dict (not text/binary from error pages)

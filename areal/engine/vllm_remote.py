@@ -89,6 +89,7 @@ class VLLMBackend:
                 )
             payload["model"] = get_versioned_lora_name(lora_name, version)
 
+        headers = {"X-Request-Id": str(req.rid)} if req.rid else None
         if req.vision_msg_vllm:
             images = iter(req.image_data)
             parsed_input = req.vision_msg_vllm[0]
@@ -108,10 +109,23 @@ class VLLMBackend:
                             }
             payload["messages"] = parsed_input.copy()
             payload["logprobs"] = True
-            return HttpRequest(endpoint="/v1/chat/completions", payload=payload)
+            return HttpRequest(
+                endpoint="/v1/chat/completions", payload=payload, headers=headers
+            )
         else:
             payload["prompt"] = req.input_ids.copy()
-            return HttpRequest(endpoint="/v1/completions", payload=payload)
+            return HttpRequest(
+                endpoint="/v1/completions", payload=payload, headers=headers
+            )
+
+    def build_abort_request(self, request_id: str) -> HttpRequest:
+        """Build a non-destructive single-request abort call for vLLM."""
+        return HttpRequest(
+            endpoint=f"/areal_abort_request/{request_id}",
+            payload={},
+            method="POST",
+            best_effort=True,
+        )
 
     def parse_generation_response(
         self, response: dict[str, Any]

@@ -348,6 +348,64 @@ async def areal_continue_generation(raw_request: Request):
     return to_json_response(True, "Generation continued")
 
 
+def _resolve_abort_targets(llm, request_id: str) -> list[str]:
+    """Resolve vLLM internal request IDs matching an external X-Request-Id."""
+    rid = str(request_id).strip()
+    if not rid:
+        return []
+    targets: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            targets.append(candidate)
+
+    output_processor = getattr(llm, "output_processor", None)
+    if output_processor is not None:
+        ext_map = getattr(output_processor, "external_req_ids", None)
+        if isinstance(ext_map, dict):
+            mapped = ext_map.get(rid)
+            if isinstance(mapped, str):
+                _add(mapped)
+            elif isinstance(mapped, (list, set, tuple)):
+                for item in mapped:
+                    _add(str(item))
+        req_states = getattr(output_processor, "request_states", None)
+        if isinstance(req_states, dict):
+            for key in req_states:
+                key_str = str(key)
+                if (
+                    key_str == rid
+                    or key_str.startswith(f"cmpl-{rid}-")
+                    or key_str.startswith(f"chatcmpl-{rid}")
+                    or f"-{rid}-" in key_str
+                    or key_str.endswith(f"-{rid}")
+                ):
+                    _add(key_str)
+
+    _add(rid)
+    _add(f"cmpl-{rid}-0")
+    _add(f"chatcmpl-{rid}")
+    return targets
+
+
+@router.post("/areal_abort_request/{request_id}")
+async def areal_abort_request(request_id: str, raw_request: Request):
+    """Non-destructively abort a single request without clearing KV prefix cache."""
+    llm = raw_request.app.state.engine_client
+    targets = _resolve_abort_targets(llm, request_id)
+    if targets:
+        try:
+            await llm.abort(targets)
+        except TypeError:
+            for target in targets:
+                await llm.abort(target)
+        except Exception as exc:
+            logger.debug("areal_abort_request(%s) ignored error: %s", request_id, exc)
+    return JSONResponse({"status": "ok", "aborted": targets})
+
+
 async def _wait_if_paused():
     """Wait if generation is paused."""
     if not _generation_run_event.is_set():
