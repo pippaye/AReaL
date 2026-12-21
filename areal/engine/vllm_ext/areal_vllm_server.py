@@ -9,12 +9,28 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from vllm.entrypoints.openai.api_server import build_app as _original_build_app
 from vllm.entrypoints.openai.api_server import run_server
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
+
+try:
+    from vllm.entrypoints.openai.cli_args import (
+        make_arg_parser,
+        validate_parsed_serve_args,
+    )
+except ImportError:
+    from vllm.entrypoints.launchers.cli_args import (
+        make_arg_parser,
+        validate_parsed_serve_args,
+    )
+
 from vllm.entrypoints.openai.completion.api_router import (
     create_completion as original_create_completion,
 )
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
-from vllm.entrypoints.openai.engine.protocol import ErrorResponse, OpenAIBaseModel
+
+try:
+    from vllm.entrypoints.openai.engine.protocol import ErrorResponse, OpenAIBaseModel
+except ImportError:
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
+
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -569,8 +585,15 @@ if __name__ == "__main__":
         )
         return app
 
-    # Patch build_app so run_server uses our version
+    # Patch build_app so run_server uses our version (vLLM >= 0.30 moved
+    # run_server into vllm.entrypoints.launchers.api_server.entry).
     _api_server_module.build_app = _areal_build_app
+    try:
+        import vllm.entrypoints.launchers.api_server.entry as _entry_module
+
+        _entry_module.build_app = _areal_build_app
+    except ImportError:
+        pass
 
     cli_env_setup()
     parser = FlexibleArgumentParser(
